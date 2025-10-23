@@ -4,6 +4,23 @@
 
 A Kubernetes scheduler plugin that evaluates pod placement to spread pods evenly across topology domains (zones, nodes, etc.) based on configurable constraints. Prevents unbalanced pod distribution by calculating skew and rejecting node placements that exceed maximum allowed imbalance.
 
+## Quick Start
+
+**Current State:** The codebase has stub implementations that compile but fail tests. Your task is to replace the stub returns with actual logic.
+
+**Files to Implement:**
+- `pkg/scheduler/framework/plugins/podtopologyspread/common.go` - 7 functions
+- `pkg/scheduler/framework/plugins/podtopologyspread/filtering.go` - 11 functions
+- `pkg/scheduler/framework/plugins/podtopologyspread/plugin.go` - 6 functions
+
+**Success Criteria:** All tests pass when running `go test -v` in the plugin directory.
+
+**Key Implementation Pattern:**
+1. Find stub functions (those returning `nil`, `0`, `true`, `false` without logic)
+2. Replace stub returns with actual implementation following the specs below
+3. Add required imports only when you use them (see "Required Imports" section)
+4. Test frequently to catch errors early
+
 ## Available Dependencies
 
 - k8s.io/api: v0.0.0 (local staging)
@@ -349,63 +366,178 @@ The plugin is split across three main files:
 
 **Conversion:** Created from `v1.TopologySpreadConstraint` by `filterTopologySpreadConstraints()`.
 
+## Critical Implementation Details
+
+### Current State
+The codebase has **stub implementations** that return placeholder values:
+- All functions in `filtering.go`, `common.go`, and `plugin.go` currently return empty/default values
+- The code **compiles successfully** but tests fail because implementations are missing
+- You must **replace the stub returns** with actual logic
+
+### Required Imports
+When implementing functions, you will need to add these imports:
+- `common.go`: Add `metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"`, `v1helper "k8s.io/component-helpers/scheduling/corev1"`, `"k8s.io/kubernetes/pkg/scheduler/framework/plugins/helper"`, `"k8s.io/utils/ptr"`
+- `filtering.go`: Add `"fmt"`, `"maps"`, `"k8s.io/apimachinery/pkg/labels"`, `"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"`, `"k8s.io/klog/v2"`
+- `plugin.go`: Add `"k8s.io/apimachinery/pkg/api/equality"`, `"k8s.io/apimachinery/pkg/labels"`, `"k8s.io/kubernetes/pkg/scheduler/util"`
+
+**IMPORTANT:** Only add imports when you actually use them in your implementation. Don't add all imports at once.
+
+### Function Return Value Patterns
+
+**PreFilter Phase:**
+- `PreFilter()` must call `calPreFilterState()`, store result in cycleState, and return `fwk.Skip` status when constraints are empty
+- `calPreFilterState()` must return `&preFilterState{}` (not nil) when there are no constraints
+- Store state in cycleState using: `cycleState.Write(preFilterStateKey, s)`
+
+**State Retrieval:**
+- `getPreFilterState()` must read from cycleState using key `preFilterStateKey`
+- Return formatted error if cycleState.Read() fails or type assertion fails
+- Error format: `fmt.Errorf("reading %q from cycleState: %w", preFilterStateKey, err)` or `fmt.Errorf("%+v convert to podtopologyspread.preFilterState error", c)`
+
+**Clone Implementation:**
+- Return nil if state is nil
+- Copy `CriticalPaths` array by creating new array and copying each element: `copy.CriticalPaths[i] = &criticalPaths{paths[0], paths[1]}`
+- Clone `TpValueToMatchNum` maps using `maps.Clone()` from Go standard library
+- Constraints array is shared (not copied) because it's immutable
+
+**Critical Paths Update:**
+- Check if topology value exists in paths[0] or paths[1] first
+- If exists, update the MatchNum and swap if paths[0] > paths[1]
+- If doesn't exist, compare against both paths and update the appropriate one
+- Always maintain invariant: paths[0].MatchNum <= paths[1].MatchNum
+
+**Node Filtering:**
+- `Filter()` must check topology key existence and return `fwk.UnschedulableAndUnresolvable` when missing
+- Use `klog.V(5).Info()` for logging node rejections (see error messages in constants)
+- Return `fwk.Unschedulable` (not `fwk.UnschedulableAndUnresolvable`) when skew exceeds MaxSkew
+
+**Constraint Processing:**
+- `filterTopologySpreadConstraints()` must parse label selector using `metav1.LabelSelectorAsSelector()`
+- Default values: MinDomains=1 (use `ptr.Deref(c.MinDomains, 1)`), NodeAffinityPolicy=Honor, NodeTaintsPolicy=Ignore
+- Only process constraints where `WhenUnsatisfiable == action` parameter
+
+**State Updates:**
+- `updateWithPod()` must check namespace match, node label match, and inclusion policies before updating
+- When feature disabled (legacy mode), only check NodeAffinity, not NodeTaints
+- Update both `TpValueToMatchNum` and `CriticalPaths` for each affected constraint
+
+### Helper Function Usage
+
+**Default Constraints:**
+- Use `helper.DefaultSelector(p, pl.services, pl.replicationCtrls, pl.replicaSets, pl.statefulSets)` to get workload selector
+- If selector is empty, return `nil, nil` (no default constraints)
+
+**Node Affinity:**
+- Get required node affinity using `nodeaffinity.GetRequiredNodeAffinity(pod)`
+- Match nodes using `requiredSchedulingTerm.Match(node)`
+- Ignore parsing errors for backwards compatibility: `if match, _ := requiredSchedulingTerm.Match(node)`
+
+**Node Taints:**
+- Find untolerated taints using `v1helper.FindMatchingUntoleratedTaint(node.Spec.Taints, pod.Spec.Tolerations, helper.DoNotScheduleTaintsFilterFunc())`
+- Return false from matchNodeInclusionPolicies when untolerated NoSchedule taints found
+
+**Parallelization:**
+- Use `pl.parallelizer.Until(ctx, len(allNodes), processNode, pl.Name())` to process nodes in parallel
+- Define processNode as a closure that processes one node at index n
+
 ## Implementation Tips
 
 ### Step 1: Start with Common Helpers
 
 Implement these first as they have no dependencies:
-- `nodeLabelsMatchSpreadConstraints()` - Simple loop checking all keys exist
-- `countPodsMatchSelector()` - Loop through pods, check namespace, deletion, and selector
-- `podLabelsMatchSpreadConstraints()` - Check if any constraint's selector matches
+- `nodeLabelsMatchSpreadConstraints()` - Simple loop checking all keys exist (replace `return true`)
+- `countPodsMatchSelector()` - Loop through pods, check namespace, deletion, and selector (replace `return 0`)
+- `podLabelsMatchSpreadConstraints()` - Check if any constraint's selector matches (replace `return false`)
 
 ### Step 2: Implement Constraint Processing
 
 These build on step 1:
-- `mergeLabelSetWithSelector()` - Create selector from labels, add requirements
-- `matchNodeInclusionPolicies()` - Check NodeAffinityPolicy and NodeTaintsPolicy
-- `filterTopologySpreadConstraints()` - Parse selectors, set defaults, filter by action
-- `buildDefaultConstraints()` - Use helper.DefaultSelector() to get workload selector
+- `mergeLabelSetWithSelector()` - Create selector from labels using `labels.SelectorFromSet()`, then add all requirements from original selector
+- `matchNodeInclusionPolicies()` - Check NodeAffinityPolicy first (return false if doesn't match), then NodeTaintsPolicy (return false if untolerated taints found)
+- `filterTopologySpreadConstraints()` - Loop through constraints, filter by `WhenUnsatisfiable == action`, parse selector, handle MatchLabelKeys if feature enabled, set defaults
+- `buildDefaultConstraints()` - Call `filterTopologySpreadConstraints()` with `pl.defaultConstraints`, get selector using `helper.DefaultSelector()`, return nil if selector is empty, assign selector to all constraints
 
 ### Step 3: Build State Management
 
 Core state building:
-- `criticalPaths.update()` - Handle 3 cases: update existing, new minimum, new second path
-- `minMatchNum()` - Check domain count vs MinDomains, return 0 or paths[0].MatchNum
-- `getPreFilterState()` - Read from cycleState with error handling
-- `Clone()` - Deep copy CriticalPaths and TpValueToMatchNum
+- `criticalPaths.update()` - First check if tpVal exists in paths[0] or paths[1] (compare strings), update MatchNum if exists and swap if needed, otherwise insert in appropriate position
+- `minMatchNum()` - Get minMatchNum from `paths[0].MatchNum`, count domains with `len(TpValueToMatchNum[constraintID])`, return 0 if domain count < minDomains, else return minMatchNum
+- `getPreFilterState()` - Call `cycleState.Read(preFilterStateKey)`, check error, type assert to `*preFilterState`, return formatted errors
+- `Clone()` - Check if nil, create new state with shared Constraints, new slices for CriticalPaths and TpValueToMatchNum, copy each criticalPaths element, clone each map
 
 ### Step 4: Implement PreFilter State Building
 
 Main state computation:
-- `calPreFilterState()` - Use parallelizer to process nodes, build maps and critical paths
-  - Use `nodeLabelsMatchSpreadConstraints()` early to skip invalid nodes
-  - Process each constraint's selector against all pods
-  - Update counts and critical paths as you go
+- `calPreFilterState()` - Get constraints, return empty state if none, initialize state with arrays, use parallelizer to process nodes in parallel
+  - Create processNode closure that takes index n
+  - In processNode: get node from allNodes[n], check node affinity (if feature disabled), check node has all topology keys, build array of topologyCount
+  - For each constraint: check inclusion policies (if feature enabled), get topology value, count matching pods, append to topologyCount array
+  - Store topologyCount array in slice indexed by node
+  - After parallelizer: aggregate counts from all nodes into state.TpValueToMatchNum
+  - Initialize critical paths using `newCriticalPaths()`, then update with each topology value and count
 
 ### Step 5: Implement Filtering
 
 Core filtering logic:
-- `PreFilter()` - Call `calPreFilterState()`, handle empty constraints (return Skip), write to cycleState
-- `Filter()` - Get state, check topology key exists, calculate skew, compare to MaxSkew
-  - Return UnschedulableAndUnresolvable for missing keys
-  - Return Unschedulable when skew > MaxSkew
+- `PreFilter()` - Call `calPreFilterState()`, check error, check if empty constraints (return `fwk.Skip`), write state to cycleState, return nil
+- `Filter()` - Get node from nodeInfo, get state, return nil if empty constraints, loop through constraints
+  - Check if node has topology key, return `fwk.UnschedulableAndUnresolvable` with logging if missing
+  - Get topology value from node labels, get matchNum from state map (defaults to 0 if not present)
+  - Calculate selfMatchNum (1 if pod matches selector, 0 otherwise) using `labels.Set(pod.Labels)`
+  - Get minMatchNum from state, calculate skew = matchNum + selfMatchNum - minMatchNum
+  - If skew > MaxSkew, log and return `fwk.Unschedulable`
+  - Return nil if all constraints pass
 
 ### Step 6: Implement Dynamic Updates
 
 Preemption support:
-- `updateWithPod()` - Check namespace, node labels, apply legacy/new inclusion logic, update counts and paths
-- `AddPod()` - Get state, call updateWithPod with delta=+1
-- `RemovePod()` - Get state, call updateWithPod with delta=-1
+- `updateWithPod()` - Check state/pod/node not nil, check namespace match, check node has all topology keys, get required node affinity
+  - If feature disabled: check node affinity and return if doesn't match
+  - Convert pod labels to `labels.Set`, loop through constraints
+  - Check if pod matches constraint selector, skip if not
+  - If feature enabled: check inclusion policies, skip if doesn't match
+  - Get topology value from node labels, update count: `state.TpValueToMatchNum[i][topologyValue] += delta`
+  - Update critical paths with new count
+- `AddPod()` - Get state from cycleState (handle error), call `updateWithPod(s, podInfoToAdd.GetPod(), podToSchedule, nodeInfo.Node(), 1)`, return nil
+- `RemovePod()` - Get state from cycleState (handle error), call `updateWithPod(s, podInfoToRemove.GetPod(), podToSchedule, nodeInfo.Node(), -1)`, return nil
 
 ### Step 7: Implement Plugin Helpers
 
 Plugin lifecycle:
-- `getConstraints()` - Check pod.Spec.TopologySpreadConstraints, else use buildDefaultConstraints
-- `involvedInTopologySpreading()` - Check UID equality or same namespace + scheduled
-- `hasConstraintWithNodeTaintsPolicyHonor()` - Loop constraints checking NodeTaintsPolicy
-- `isSchedulableAfterNodeChange()` - Get constraints, check if node has topology keys or labels changed
-- `isSchedulableAfterPodChange()` - Get constraints, check label changes, toleration changes
-- `checkTopologyKeyLabelsChanged()` - Compare old/new node labels for constraint topology keys
+- `getConstraints()` - If pod has TopologySpreadConstraints, call filterTopologySpreadConstraints with DoNotSchedule action, else call buildDefaultConstraints
+- `involvedInTopologySpreading()` - Return true if UIDs match OR if incomingPod has NodeName and same namespace as podWithSpreading
+- `hasConstraintWithNodeTaintsPolicyHonor()` - Loop through constraints, return true if any has `NodeTaintsPolicy == v1.NodeInclusionPolicyHonor`
+- `isSchedulableAfterNodeChange()` - Use `util.As[*v1.Node]` to get old/new nodes, get constraints, check if node labels match constraints before/after, check if topology key labels changed or taints changed
+- `isSchedulableAfterPodChange()` - Use `util.As[*v1.Pod]` to get old/new pods, check if involved in spreading, get constraints, check if tolerations changed (for NodeTaintsPolicy Honor), check if labels changed affecting selector match
+- `checkTopologyKeyLabelsChanged()` - Loop through constraints, check if `originalLabels[topologyKey] != modifiedLabels[topologyKey]`
+- `sizeHeuristic()` - Return nodes if `constraint.TopologyKey == v1.LabelHostname`, else return 0
+
+## Testing and Validation
+
+### Running Tests
+After implementing the functions, run the tests to validate your implementation:
+```bash
+cd pkg/scheduler/framework/plugins/podtopologyspread
+go test -v
+```
+
+### Expected Test Files
+The removed test files that should pass after correct implementation:
+- `filtering_test.go` - Tests for PreFilter, Filter, state updates, and critical path management
+- `scoring_test.go` - Tests for PreScore phase and scoring logic
+- `plugin_test.go` - Tests for queueing hints and constraint extraction
+
+### Test Coverage Target
+The complete implementation should achieve approximately **19.5% test coverage** based on the baseline, but more importantly, **all tests should pass**.
+
+### Common Test Failures
+If tests are failing, check these common issues:
+1. **Stub returns not replaced** - Ensure all `return nil, nil` or `return 0` stubs are replaced with actual logic
+2. **Missing imports** - Add required imports as you implement each function
+3. **Wrong error formats** - Use exact error message formats shown in "Function Return Value Patterns"
+4. **Feature flag handling** - Check both legacy (feature disabled) and new (feature enabled) code paths
+5. **Critical paths not updated** - Ensure update() is called whenever pod counts change
+6. **Skew comparison** - Use `>` not `>=` when comparing skew to MaxSkew
 
 ## Common Pitfalls
 
