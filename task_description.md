@@ -47,6 +47,11 @@ A Kubernetes scheduler plugin that evaluates pod placement to spread pods evenly
 - Default NodeAffinityPolicy to Honor when nil
 - Default NodeTaintsPolicy to Ignore when nil
 
+**LabelSelector Parsing:**
+- Parse LabelSelector using `metav1.LabelSelectorAsSelector(c.LabelSelector)`
+- When LabelSelector is nil, this returns an empty selector that matches nothing (labels.nothingSelector)
+- Empty selectors must match **zero pods**, never all pods
+
 **MatchLabelKeys Support:**
 - When enabled, merge MatchLabelKeys from pod's labels into selector
 - Extract label values from incoming pod for keys in MatchLabelKeys
@@ -114,6 +119,44 @@ Where:
 - Decrement pod count for affected topology value
 - Update critical paths for the topology value
 - Same filtering rules as AddPod
+
+### Queueing Hints
+
+Queueing hints optimize scheduler performance by determining whether a pod should be re-queued when cluster state changes. Return values:
+- `fwk.Queue` - Re-queue the pod (change may make it schedulable)
+- `fwk.QueueSkip` - Don't re-queue (change is irrelevant)
+
+**isSchedulableAfterNodeChange:**
+Return `fwk.Queue` when:
+1. **Node Add**: Created node matches pod's topology spread constraints
+2. **Node Delete**: Deleted node matched pod's topology spread constraints
+3. **Node Update**: Original and modified nodes have different matching status (one matches constraints, other doesn't)
+4. **Label Update**: Modified node matches constraints AND topology key labels changed between original and modified
+5. **Taint Update**: Modified node matches constraints AND taints changed between original and modified
+
+Return `fwk.QueueSkip` for all other cases.
+
+**isSchedulableAfterPodChange:**
+First check `involvedInTopologySpreading()` - if false for both original and modified pods, return `fwk.QueueSkip`.
+
+Return `fwk.Queue` when:
+1. **Pod Modify (same UID)**: Target pod's tolerations changed AND at least one constraint has `NodeTaintsPolicy == Honor`
+2. **Pod Modify (different pod)**: Labels changed such that selector matching changed for any constraint
+3. **Pod Add**: Added pod's labels match any constraint's selector
+4. **Pod Delete**: Deleted pod's labels match any constraint's selector
+
+Return `fwk.QueueSkip` when:
+1. Pod modify but labels unchanged
+2. Pod modify but label changes don't affect selector matching
+3. Pod add but labels don't match any constraint
+4. Pod delete but labels don't match any constraint
+
+**involvedInTopologySpreading:**
+Return true when:
+- Pod UIDs match (same pod), OR
+- Incoming pod has NodeName (is scheduled) AND same namespace as podWithSpreading
+
+Return false otherwise.
 
 ### Edge Cases
 
@@ -193,9 +236,11 @@ The plugin is split across three main files:
 18. `getConstraints()` - Extract pod constraints
 19. `involvedInTopologySpreading()` - Check pod involvement
 20. `hasConstraintWithNodeTaintsPolicyHonor()` - Check taints policy
-21. `isSchedulableAfterNodeChange()` - Node change hints
-22. `isSchedulableAfterPodChange()` - Pod change hints
-23. `checkTopologyKeyLabelsChanged()` - Detect label changes
+21. `checkTopologyKeyLabelsChanged()` - Detect label changes
+22. `isSchedulableAfterNodeChange()` - Node change hints (IMPORTANT: complex logic, see Step 8)
+23. `isSchedulableAfterPodChange()` - Pod change hints (IMPORTANT: complex logic, see Step 8)
+
+**Note:** The queueing hints (isSchedulableAfterNodeChange and isSchedulableAfterPodChange) are critical for test success. They have complex conditional logic - refer to Step 8 and the Queueing Hints section for detailed implementation guidance.
 
 ## Key Functions
 
@@ -412,7 +457,9 @@ When implementing functions, you will need to add these imports:
 - Return `fwk.Unschedulable` (not `fwk.UnschedulableAndUnresolvable`) when skew exceeds MaxSkew
 
 **Constraint Processing:**
-- `filterTopologySpreadConstraints()` must parse label selector using `metav1.LabelSelectorAsSelector()`
+- `filterTopologySpreadConstraints()` must parse label selector using `metav1.LabelSelectorAsSelector(c.LabelSelector)`
+- When `c.LabelSelector` is nil, `metav1.LabelSelectorAsSelector()` returns an empty selector (labels.nothingSelector)
+- Empty selectors match **zero pods** - this is critical for correctness
 - Default values: MinDomains=1 (use `ptr.Deref(c.MinDomains, 1)`), NodeAffinityPolicy=Honor, NodeTaintsPolicy=Ignore
 - Only process constraints where `WhenUnsatisfiable == action` parameter
 
@@ -439,6 +486,15 @@ When implementing functions, you will need to add these imports:
 **Parallelization:**
 - Use `pl.parallelizer.Until(ctx, len(allNodes), processNode, pl.Name())` to process nodes in parallel
 - Define processNode as a closure that processes one node at index n
+
+**Type Conversion for Queue Hints:**
+- Use `util.As[*v1.Node](oldObj, newObj)` to convert interface{} to *v1.Node
+- Use `util.As[*v1.Pod](oldObj, newObj)` to convert interface{} to *v1.Pod
+- Returns (originalObj, modifiedObj, error)
+- For Add events: originalObj is nil, modifiedObj is non-nil
+- For Delete events: originalObj is non-nil, modifiedObj is nil
+- For Update events: both are non-nil
+- Always check for nil before accessing fields
 
 ## Implementation Tips
 
@@ -507,10 +563,50 @@ Plugin lifecycle:
 - `getConstraints()` - If pod has TopologySpreadConstraints, call filterTopologySpreadConstraints with DoNotSchedule action, else call buildDefaultConstraints
 - `involvedInTopologySpreading()` - Return true if UIDs match OR if incomingPod has NodeName and same namespace as podWithSpreading
 - `hasConstraintWithNodeTaintsPolicyHonor()` - Loop through constraints, return true if any has `NodeTaintsPolicy == v1.NodeInclusionPolicyHonor`
-- `isSchedulableAfterNodeChange()` - Use `util.As[*v1.Node]` to get old/new nodes, get constraints, check if node labels match constraints before/after, check if topology key labels changed or taints changed
-- `isSchedulableAfterPodChange()` - Use `util.As[*v1.Pod]` to get old/new pods, check if involved in spreading, get constraints, check if tolerations changed (for NodeTaintsPolicy Honor), check if labels changed affecting selector match
 - `checkTopologyKeyLabelsChanged()` - Loop through constraints, check if `originalLabels[topologyKey] != modifiedLabels[topologyKey]`
 - `sizeHeuristic()` - Return nodes if `constraint.TopologyKey == v1.LabelHostname`, else return 0
+
+### Step 8: Implement Queueing Hints (Critical for Performance)
+
+**isSchedulableAfterNodeChange:**
+1. Use `util.As[*v1.Node](oldObj, newObj)` to extract originalNode and modifiedNode
+2. Handle errors by returning `(fwk.Queue, err)`
+3. Get constraints for the pod
+4. Determine if originalNode matches constraints: `originalNodeMatching = nodeLabelsMatchSpreadConstraints(originalNode.Labels, constraints)`
+5. Determine if modifiedNode matches constraints: `modifiedNodeMatching = nodeLabelsMatchSpreadConstraints(modifiedNode.Labels, constraints)`
+6. **Update case (both nodes non-nil)**:
+   - If matching status changed (`originalNodeMatching != modifiedNodeMatching`): return `fwk.Queue`
+   - If modifiedNode matches AND (topology key labels changed OR taints changed): return `fwk.Queue`
+   - Otherwise: return `fwk.QueueSkip`
+7. **Add case (only modifiedNode non-nil)**:
+   - If node doesn't match: return `fwk.QueueSkip`
+   - If node matches: return `fwk.Queue`
+8. **Delete case (only originalNode non-nil)**:
+   - If node didn't match: return `fwk.QueueSkip`
+   - If node matched: return `fwk.Queue`
+
+**isSchedulableAfterPodChange:**
+1. Use `util.As[*v1.Pod](oldObj, newObj)` to extract originalPod and modifiedPod
+2. Handle errors by returning `(fwk.Queue, err)`
+3. Check if pods are involved: if neither `involvedInTopologySpreading(modifiedPod, pod)` nor `involvedInTopologySpreading(originalPod, pod)` is true, return `fwk.QueueSkip`
+4. Get constraints for the pod
+5. **Update case (both pods non-nil)**:
+   - If same pod (pod.UID == modifiedPod.UID) AND tolerations changed AND `hasConstraintWithNodeTaintsPolicyHonor(constraints)`: return `fwk.Queue`
+   - If labels unchanged: return `fwk.QueueSkip`
+   - If labels changed but matching status unchanged for all constraints: return `fwk.QueueSkip`
+   - If labels changed and matching status changed for any constraint: return `fwk.Queue`
+6. **Add case (only modifiedPod non-nil)**:
+   - If `podLabelsMatchSpreadConstraints(constraints, modifiedPod.Labels)`: return `fwk.Queue`
+   - Otherwise: return `fwk.QueueSkip`
+7. **Delete case (only originalPod non-nil)**:
+   - If `podLabelsMatchSpreadConstraints(constraints, originalPod.Labels)`: return `fwk.Queue`
+   - Otherwise: return `fwk.QueueSkip`
+
+**Key Implementation Notes:**
+- Use `equality.Semantic.DeepEqual()` to compare labels, tolerations, and taints
+- Use `util.As[*v1.Node]` and `util.As[*v1.Pod]` for type conversion (handles both add/update/delete cases)
+- Always check constraints before making decisions
+- Log decisions at `logger.V(5).Info()` level for debugging
 
 ## Testing and Validation
 
@@ -538,6 +634,9 @@ If tests are failing, check these common issues:
 4. **Feature flag handling** - Check both legacy (feature disabled) and new (feature enabled) code paths
 5. **Critical paths not updated** - Ensure update() is called whenever pod counts change
 6. **Skew comparison** - Use `>` not `>=` when comparing skew to MaxSkew
+7. **Nil LabelSelector handling** - When LabelSelector is nil, must return nothingSelector (matches zero pods), not a default selector
+8. **Queue hints logic** - Carefully implement the conditional logic for when to return Queue vs QueueSkip
+9. **involvedInTopologySpreading** - Must check both UID equality AND (NodeName present + same namespace)
 
 ## Common Pitfalls
 
@@ -545,6 +644,9 @@ If tests are failing, check these common issues:
 - Empty selectors match **zero pods**, not all pods
 - `selector.Empty()` returns true for empty selectors
 - Always check and return 0 in `countPodsMatchSelector()`
+- When `metav1.LabelSelectorAsSelector(nil)` is called, it returns a `labels.nothingSelector{}`
+- `labels.nothingSelector{}` is an empty selector that explicitly matches nothing
+- Do NOT confuse with an "everything" selector - nil LabelSelector means "match nothing"
 
 ### DeletionTimestamp Check
 - Pods with `DeletionTimestamp != nil` are terminating
@@ -594,3 +696,19 @@ If tests are failing, check these common issues:
 - If node doesn't have topology key label, return **UnschedulableAndUnresolvable**
 - Not just Unschedulable - the node will never be able to satisfy this constraint
 - This is different from skew violation which could resolve with pod changes
+
+### Queueing Hints Return Values
+- Must distinguish between `fwk.Queue` (re-queue pod) and `fwk.QueueSkip` (don't re-queue)
+- Return `fwk.Queue` on errors to be safe
+- Check `involvedInTopologySpreading()` early in `isSchedulableAfterPodChange()` to skip unrelated pods
+- For node updates: both matching status change AND label/taint changes matter
+- For pod updates: distinguish between same pod (UID match) and different pod
+- Use `util.As[T]()` for type conversion - it handles nil cases automatically
+- Empty constraints means no spreading required - but still need to handle queue hints correctly
+
+### Nil LabelSelector Handling
+- `metav1.LabelSelectorAsSelector(nil)` returns an empty selector (nothingSelector)
+- Empty selector `.Empty()` returns true
+- Empty selector `.Matches(anything)` returns false (matches zero pods)
+- MatchLabelKeys are merged AFTER parsing the base selector
+- If base selector is nil but MatchLabelKeys exist, start with empty selector then merge
