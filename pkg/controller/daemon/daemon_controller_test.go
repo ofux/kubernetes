@@ -3673,3 +3673,22 @@ func TestShouldIgnoreNodeUpdate(t *testing.T) {
 		}
 	}
 }
+
+func currentDSHash(dsc *daemonSetsController, ds *apps.DaemonSet) (string, error) {
+	cur, _, err := dsc.constructHistory(context.TODO(), ds)
+	if err != nil {
+		return "", err
+	}
+	return cur.Labels[apps.DefaultDaemonSetUniqueLabelKey], nil
+}
+
+func newUpdateSurge(value intstr.IntOrString) apps.DaemonSetUpdateStrategy {
+	zero := intstr.FromInt32(0)
+	return apps.DaemonSetUpdateStrategy{
+		Type: apps.RollingUpdateDaemonSetStrategyType,
+		RollingUpdate: &apps.RollingUpdateDaemonSet{
+			MaxUnavailable: &zero,
+			MaxSurge:       &value,
+		},
+	}
+}
