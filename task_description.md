@@ -27,8 +27,10 @@ Supported operators:
 - NotIn: node label value must not be in the provided value list
 - Exists: node must have the label key (values ignored)
   - Validation should ensure values list is empty with error message: "values set must be empty for exists and does not exist"
+  - This validation must be performed during construction, not during matching
 - DoesNotExist: node must not have the label key (values ignored)
   - Validation should ensure values list is empty with error message: "values set must be empty for exists and does not exist"
+  - This validation must be performed during construction, not during matching
 - Gt: node label value must be greater than the provided value (string comparison)
 - Lt: node label value must be less than the provided value (string comparison)
 
@@ -63,7 +65,10 @@ Supported operators:
 - Field selector with multiple values returns "must have one element" error
 - Errors include field path for precise location identification
   - Use the field.Path parameter passed to constructor functions to build error paths
+  - Validation functions from apimachinery/pkg/util/validation can be used to validate label keys and values
 - Multiple validation errors should be collected and aggregated together
+  - All validation errors from all terms should be collected before returning
+  - Use aggregation to combine multiple errors into a single error response
 
 #### Lazy Error Mode
 - Parse errors reported only when no terms match
