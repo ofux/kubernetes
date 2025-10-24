@@ -24,7 +24,6 @@ import (
 	v1 "k8s.io/api/core/v1"
 	extensions "k8s.io/api/extensions/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	intstrutil "k8s.io/apimachinery/pkg/util/intstr"
 	v1helper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
 )
 
@@ -128,46 +127,16 @@ func AllowsSurge(ds *apps.DaemonSet) bool {
 	return err == nil && maxSurge > 0
 }
 
-// SurgeCount returns 0 if surge is not requested, the expected surge number to allow
-// out of numberToSchedule if surge is configured, or an error if the surge percentage
-// requested is invalid.
 func SurgeCount(ds *apps.DaemonSet, numberToSchedule int) (int, error) {
-	if ds.Spec.UpdateStrategy.Type != apps.RollingUpdateDaemonSetStrategyType {
-		return 0, nil
-	}
-
-	r := ds.Spec.UpdateStrategy.RollingUpdate
-	if r == nil {
-		return 0, nil
-	}
-	// If surge is not requested, we should default to 0.
-	if r.MaxSurge == nil {
-		return 0, nil
-	}
-	return intstrutil.GetScaledValueFromIntOrPercent(r.MaxSurge, numberToSchedule, true)
+	return 0, nil
 }
 
-// UnavailableCount returns 0 if unavailability is not requested, the expected
-// unavailability number to allow out of numberToSchedule if requested, or an error if
-// the unavailability percentage requested is invalid.
 func UnavailableCount(ds *apps.DaemonSet, numberToSchedule int) (int, error) {
-	if ds.Spec.UpdateStrategy.Type != apps.RollingUpdateDaemonSetStrategyType {
-		return 0, nil
-	}
-	r := ds.Spec.UpdateStrategy.RollingUpdate
-	if r == nil {
-		return 0, nil
-	}
-	return intstrutil.GetScaledValueFromIntOrPercent(r.MaxUnavailable, numberToSchedule, true)
+	return 0, nil
 }
 
-// IsPodUpdated checks if pod contains label value that either matches templateGeneration or hash
 func IsPodUpdated(pod *v1.Pod, hash string, dsTemplateGeneration *int64) bool {
-	// Compare with hash to see if the pod is updated, need to maintain backward compatibility of templateGeneration
-	templateMatches := dsTemplateGeneration != nil &&
-		pod.Labels[extensions.DaemonSetTemplateGenerationKey] == fmt.Sprint(*dsTemplateGeneration)
-	hashMatches := len(hash) > 0 && pod.Labels[extensions.DefaultDaemonSetUniqueLabelKey] == hash
-	return hashMatches || templateMatches
+	return false
 }
 
 // ReplaceDaemonSetPodNodeNameNodeAffinity replaces the RequiredDuringSchedulingIgnoredDuringExecution
