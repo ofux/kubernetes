@@ -26,7 +26,9 @@ Supported operators:
 - In: node label value must be in the provided value list
 - NotIn: node label value must not be in the provided value list
 - Exists: node must have the label key (values ignored)
+  - Validation should ensure values list is empty
 - DoesNotExist: node must not have the label key (values ignored)
+  - Validation should ensure values list is empty
 - Gt: node label value must be greater than the provided value (string comparison)
 - Lt: node label value must be less than the provided value (string comparison)
 
@@ -34,6 +36,7 @@ Supported operators:
 - Support only metadata.name field
 - Supported operators: In, NotIn
 - In and NotIn operators require exactly one value in the values array
+  - Validation should check the length of the values array
 - Multiple field requirements within a term are ANDed
 
 ### Preferred Scheduling Terms
@@ -58,8 +61,11 @@ Supported operators:
 - Invalid operators return "not supported" errors
 - Field selector with multiple values returns "must have one element" error
 - Errors include field path for precise location identification
+  - Use the field.Path parameter passed to constructor functions to build error paths
+- Multiple validation errors should be collected and aggregated together
 
 #### Lazy Error Mode
 - Parse errors reported only when no terms match
 - If any term matches successfully, errors are suppressed
 - Enables backwards compatibility for pods with partially invalid selectors
+- Implementation note: Store parse errors during construction and return them during matching if no terms succeed
