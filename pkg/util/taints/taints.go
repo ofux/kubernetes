@@ -24,7 +24,6 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
-	"k8s.io/kubernetes/pkg/apis/core/helper"
 )
 
 const (
@@ -90,7 +89,7 @@ func validateTaintEffect(effect v1.TaintEffect) error {
 // It also validates the spec. For example, the form `<key>` may be used to remove a taint, but not to add one.
 func ParseTaints(spec []string) ([]v1.Taint, []v1.Taint, error) {
 	var taints, taintsToRemove []v1.Taint
-	uniqueTaints := map[v1.TaintEffect]sets.String{}
+	uniqueTaints := map[v1.TaintEffect]sets.Set[string]{}
 
 	for _, taintSpec := range spec {
 		if strings.HasSuffix(taintSpec, "-") {
@@ -114,7 +113,7 @@ func ParseTaints(spec []string) ([]v1.Taint, []v1.Taint, error) {
 			}
 			// add taint to existingTaints for uniqueness check
 			if len(uniqueTaints[newTaint.Effect]) == 0 {
-				uniqueTaints[newTaint.Effect] = sets.String{}
+				uniqueTaints[newTaint.Effect] = sets.Set[string]{}
 			}
 			uniqueTaints[newTaint.Effect].Insert(newTaint.Key)
 
@@ -140,29 +139,25 @@ func CheckIfTaintsAlreadyExists(oldTaints []v1.Taint, taints []v1.Taint) string 
 // DeleteTaintsByKey removes all the taints that have the same key to given taintKey
 func DeleteTaintsByKey(taints []v1.Taint, taintKey string) ([]v1.Taint, bool) {
 	newTaints := []v1.Taint{}
-	deleted := false
 	for i := range taints {
 		if taintKey == taints[i].Key {
-			deleted = true
 			continue
 		}
 		newTaints = append(newTaints, taints[i])
 	}
-	return newTaints, deleted
+	return newTaints, len(taints) != len(newTaints)
 }
 
 // DeleteTaint removes all the taints that have the same key and effect to given taintToDelete.
 func DeleteTaint(taints []v1.Taint, taintToDelete *v1.Taint) ([]v1.Taint, bool) {
 	newTaints := []v1.Taint{}
-	deleted := false
 	for i := range taints {
 		if taintToDelete.MatchTaint(&taints[i]) {
-			deleted = true
 			continue
 		}
 		newTaints = append(newTaints, taints[i])
 	}
-	return newTaints, deleted
+	return newTaints, len(taints) != len(newTaints)
 }
 
 // RemoveTaint tries to remove a taint from annotations list. Returns a new copy of updated Node and true if something was updated
@@ -193,7 +188,7 @@ func AddOrUpdateTaint(node *v1.Node, taint *v1.Taint) (*v1.Node, bool, error) {
 	updated := false
 	for i := range nodeTaints {
 		if taint.MatchTaint(&nodeTaints[i]) {
-			if helper.Semantic.DeepEqual(*taint, nodeTaints[i]) {
+			if nodeTaints[i].Value == taint.Value {
 				return newNode, false, nil
 			}
 			newTaints = append(newTaints, *taint)
@@ -238,17 +233,29 @@ func TaintKeyExists(taints []v1.Taint, taintKeyToMatch string) bool {
 // input: taintsNew=[a b] taintsOld=[a c]
 // output: taintsToAdd=[b] taintsToRemove=[c]
 func TaintSetDiff(taintsNew, taintsOld []v1.Taint) (taintsToAdd []*v1.Taint, taintsToRemove []*v1.Taint) {
-	for _, taint := range taintsNew {
-		if !TaintExists(taintsOld, &taint) {
-			t := taint
-			taintsToAdd = append(taintsToAdd, &t)
+	for i := range taintsNew {
+		found := false
+		for j := range taintsOld {
+			if taintsNew[i].MatchTaint(&taintsOld[j]) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			taintsToAdd = append(taintsToAdd, &taintsNew[i])
 		}
 	}
 
-	for _, taint := range taintsOld {
-		if !TaintExists(taintsNew, &taint) {
-			t := taint
-			taintsToRemove = append(taintsToRemove, &t)
+	for i := range taintsOld {
+		found := false
+		for j := range taintsNew {
+			if taintsOld[i].MatchTaint(&taintsNew[j]) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			taintsToRemove = append(taintsToRemove, &taintsOld[i])
 		}
 	}
 
@@ -257,29 +264,30 @@ func TaintSetDiff(taintsNew, taintsOld []v1.Taint) (taintsToAdd []*v1.Taint, tai
 
 // TaintSetFilter filters from the taint slice according to the passed fn function to get the filtered taint slice.
 func TaintSetFilter(taints []v1.Taint, fn func(*v1.Taint) bool) []v1.Taint {
-	res := []v1.Taint{}
-
-	for _, taint := range taints {
-		if fn(&taint) {
-			res = append(res, taint)
+	filtered := []v1.Taint{}
+	for i := range taints {
+		if fn(&taints[i]) {
+			filtered = append(filtered, taints[i])
 		}
 	}
-
-	return res
+	return filtered
 }
 
 // CheckTaintValidation checks if the given taint is valid.
 // Returns error if the given taint is invalid.
 func CheckTaintValidation(taint v1.Taint) error {
-	if errs := validation.IsQualifiedName(taint.Key); len(errs) > 0 {
-		return fmt.Errorf("invalid taint key: %s", strings.Join(errs, "; "))
+	// Empty key is invalid
+	if len(taint.Key) == 0 {
+		return fmt.Errorf("invalid taint: key cannot be empty")
 	}
-	if taint.Value != "" {
-		if errs := validation.IsValidLabelValue(taint.Value); len(errs) > 0 {
-			return fmt.Errorf("invalid taint value: %s", strings.Join(errs, "; "))
-		}
+
+	// Value exceeding 63 characters is invalid
+	if len(taint.Value) > 63 {
+		return fmt.Errorf("invalid taint: value cannot exceed 63 characters")
 	}
-	if taint.Effect != "" {
+
+	// Effect must be valid enum value when non-empty
+	if len(taint.Effect) > 0 {
 		if err := validateTaintEffect(taint.Effect); err != nil {
 			return err
 		}
