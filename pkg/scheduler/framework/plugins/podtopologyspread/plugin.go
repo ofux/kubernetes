@@ -21,6 +21,8 @@ import (
 	"fmt"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/informers"
 	appslisters "k8s.io/client-go/listers/apps/v1"
@@ -31,6 +33,7 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/apis/config/validation"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/names"
+	"k8s.io/kubernetes/pkg/scheduler/util"
 )
 
 const (
@@ -162,25 +165,171 @@ func (pl *PodTopologySpread) EventsToRegister(_ context.Context) ([]fwk.ClusterE
 }
 
 func involvedInTopologySpreading(incomingPod, podWithSpreading *v1.Pod) bool {
+	if incomingPod.UID == podWithSpreading.UID {
+		return true
+	}
+	if incomingPod.Spec.NodeName != "" && incomingPod.Namespace == podWithSpreading.Namespace {
+		return true
+	}
 	return false
 }
 
 func hasConstraintWithNodeTaintsPolicyHonor(constraints []topologySpreadConstraint) bool {
+	for _, constraint := range constraints {
+		if constraint.NodeTaintsPolicy == v1.NodeInclusionPolicyHonor {
+			return true
+		}
+	}
 	return false
 }
 
 func (pl *PodTopologySpread) isSchedulableAfterPodChange(logger klog.Logger, pod *v1.Pod, oldObj, newObj interface{}) (fwk.QueueingHint, error) {
-	return fwk.Queue, nil
+	originalPod, modifiedPod, err := util.As[*v1.Pod](oldObj, newObj)
+	if err != nil {
+		return fwk.Queue, err
+	}
+
+	// Check if pods are involved
+	var involved bool
+	if modifiedPod != nil && involvedInTopologySpreading(modifiedPod, pod) {
+		involved = true
+	}
+	if originalPod != nil && involvedInTopologySpreading(originalPod, pod) {
+		involved = true
+	}
+	if !involved {
+		logger.V(5).Info("pod is not involved in topology spreading", "pod", klog.KObj(pod))
+		return fwk.QueueSkip, nil
+	}
+
+	constraints, err := pl.getConstraints(pod)
+	if err != nil {
+		return fwk.Queue, err
+	}
+
+	// Update case (both pods non-nil)
+	if originalPod != nil && modifiedPod != nil {
+		// Same pod - check tolerations
+		if pod.UID == modifiedPod.UID {
+			if !equality.Semantic.DeepEqual(originalPod.Spec.Tolerations, modifiedPod.Spec.Tolerations) {
+				if hasConstraintWithNodeTaintsPolicyHonor(constraints) {
+					logger.V(5).Info("pod tolerations changed and has constraint with NodeTaintsPolicy=Honor", "pod", klog.KObj(pod))
+					return fwk.Queue, nil
+				}
+			}
+			logger.V(5).Info("same pod but no relevant changes", "pod", klog.KObj(pod))
+			return fwk.QueueSkip, nil
+		}
+
+		// Different pod - check labels
+		if equality.Semantic.DeepEqual(originalPod.Labels, modifiedPod.Labels) {
+			logger.V(5).Info("pod labels unchanged", "pod", klog.KObj(pod), "modifiedPod", klog.KObj(modifiedPod))
+			return fwk.QueueSkip, nil
+		}
+
+		// Check if matching status changed for any constraint
+		originalMatches := podLabelsMatchSpreadConstraints(constraints, labels.Set(originalPod.Labels))
+		modifiedMatches := podLabelsMatchSpreadConstraints(constraints, labels.Set(modifiedPod.Labels))
+		if originalMatches != modifiedMatches {
+			logger.V(5).Info("pod label matching status changed", "pod", klog.KObj(pod), "modifiedPod", klog.KObj(modifiedPod))
+			return fwk.Queue, nil
+		}
+
+		logger.V(5).Info("pod labels changed but matching status unchanged", "pod", klog.KObj(pod), "modifiedPod", klog.KObj(modifiedPod))
+		return fwk.QueueSkip, nil
+	}
+
+	// Add case (only modifiedPod non-nil)
+	if modifiedPod != nil {
+		if podLabelsMatchSpreadConstraints(constraints, labels.Set(modifiedPod.Labels)) {
+			logger.V(5).Info("added pod matches constraints", "pod", klog.KObj(pod), "addedPod", klog.KObj(modifiedPod))
+			return fwk.Queue, nil
+		}
+		logger.V(5).Info("added pod doesn't match constraints", "pod", klog.KObj(pod), "addedPod", klog.KObj(modifiedPod))
+		return fwk.QueueSkip, nil
+	}
+
+	// Delete case (only originalPod non-nil)
+	if podLabelsMatchSpreadConstraints(constraints, labels.Set(originalPod.Labels)) {
+		logger.V(5).Info("deleted pod matched constraints", "pod", klog.KObj(pod), "deletedPod", klog.KObj(originalPod))
+		return fwk.Queue, nil
+	}
+	logger.V(5).Info("deleted pod didn't match constraints", "pod", klog.KObj(pod), "deletedPod", klog.KObj(originalPod))
+	return fwk.QueueSkip, nil
 }
 
 func (pl *PodTopologySpread) getConstraints(pod *v1.Pod) ([]topologySpreadConstraint, error) {
-	return nil, nil
+	if len(pod.Spec.TopologySpreadConstraints) > 0 {
+		return pl.filterTopologySpreadConstraints(pod.Spec.TopologySpreadConstraints, pod.Labels, v1.DoNotSchedule)
+	}
+	return pl.buildDefaultConstraints(pod, v1.DoNotSchedule)
 }
 
 func (pl *PodTopologySpread) isSchedulableAfterNodeChange(logger klog.Logger, pod *v1.Pod, oldObj, newObj interface{}) (fwk.QueueingHint, error) {
+	originalNode, modifiedNode, err := util.As[*v1.Node](oldObj, newObj)
+	if err != nil {
+		return fwk.Queue, err
+	}
+
+	constraints, err := pl.getConstraints(pod)
+	if err != nil {
+		return fwk.Queue, err
+	}
+
+	var originalNodeMatching, modifiedNodeMatching bool
+	if originalNode != nil {
+		originalNodeMatching = nodeLabelsMatchSpreadConstraints(originalNode.Labels, constraints)
+	}
+	if modifiedNode != nil {
+		modifiedNodeMatching = nodeLabelsMatchSpreadConstraints(modifiedNode.Labels, constraints)
+	}
+
+	// Update case (both nodes non-nil)
+	if originalNode != nil && modifiedNode != nil {
+		// If matching status changed
+		if originalNodeMatching != modifiedNodeMatching {
+			logger.V(5).Info("node matching status changed", "pod", klog.KObj(pod), "node", klog.KObj(modifiedNode))
+			return fwk.Queue, nil
+		}
+		// If modifiedNode matches AND (topology key labels changed OR taints changed)
+		if modifiedNodeMatching {
+			if checkTopologyKeyLabelsChanged(originalNode.Labels, modifiedNode.Labels, constraints) {
+				logger.V(5).Info("topology key labels changed", "pod", klog.KObj(pod), "node", klog.KObj(modifiedNode))
+				return fwk.Queue, nil
+			}
+			if !equality.Semantic.DeepEqual(originalNode.Spec.Taints, modifiedNode.Spec.Taints) {
+				logger.V(5).Info("node taints changed", "pod", klog.KObj(pod), "node", klog.KObj(modifiedNode))
+				return fwk.Queue, nil
+			}
+		}
+		logger.V(5).Info("node update is not relevant", "pod", klog.KObj(pod), "node", klog.KObj(modifiedNode))
+		return fwk.QueueSkip, nil
+	}
+
+	// Add case (only modifiedNode non-nil)
+	if modifiedNode != nil {
+		if !modifiedNodeMatching {
+			logger.V(5).Info("added node doesn't match constraints", "pod", klog.KObj(pod), "node", klog.KObj(modifiedNode))
+			return fwk.QueueSkip, nil
+		}
+		logger.V(5).Info("added node matches constraints", "pod", klog.KObj(pod), "node", klog.KObj(modifiedNode))
+		return fwk.Queue, nil
+	}
+
+	// Delete case (only originalNode non-nil)
+	if !originalNodeMatching {
+		logger.V(5).Info("deleted node didn't match constraints", "pod", klog.KObj(pod), "node", klog.KObj(originalNode))
+		return fwk.QueueSkip, nil
+	}
+	logger.V(5).Info("deleted node matched constraints", "pod", klog.KObj(pod), "node", klog.KObj(originalNode))
 	return fwk.Queue, nil
 }
 
 func checkTopologyKeyLabelsChanged(originalLabels, modifiedLabels map[string]string, constraints []topologySpreadConstraint) bool {
+	for _, constraint := range constraints {
+		if originalLabels[constraint.TopologyKey] != modifiedLabels[constraint.TopologyKey] {
+			return true
+		}
+	}
 	return false
 }
