@@ -81,6 +81,38 @@ func TestMatchNodeSelectorTerms(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "node label matches matchExpressions terms",
+			args: args{
+				nodeSelector: &v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{
+					{
+						MatchExpressions: []v1.NodeSelectorRequirement{{
+							Key:      "label_1",
+							Operator: v1.NodeSelectorOpIn,
+							Values:   []string{"label_1_val"},
+						}},
+					},
+				}},
+				node: &v1.Node{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"label_1": "label_1_val"}}},
+			},
+			want: true,
+		},
+		{
+			name: "node field matches matchFields terms",
+			args: args{
+				nodeSelector: &v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{
+					{
+						MatchFields: []v1.NodeSelectorRequirement{{
+							Key:      "metadata.name",
+							Operator: v1.NodeSelectorOpIn,
+							Values:   []string{"host_1"},
+						}},
+					},
+				}},
+				node: &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "host_1"}},
+			},
+			want: true,
+		},
+		{
 			name: "invalid node field requirement",
 			args: args{
 				nodeSelector: &v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{
@@ -152,6 +184,30 @@ func TestMatchNodeSelectorTerms(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "labelSelectorTerm and fieldSelectorTerm was set, both node fields and labels (both matched)",
+			args: args{
+				nodeSelector: &v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{
+					{
+						MatchExpressions: []v1.NodeSelectorRequirement{{
+							Key:      "label_1",
+							Operator: v1.NodeSelectorOpIn,
+							Values:   []string{"label_1_val"},
+						}},
+						MatchFields: []v1.NodeSelectorRequirement{{
+							Key:      "metadata.name",
+							Operator: v1.NodeSelectorOpIn,
+							Values:   []string{"host_1"},
+						}},
+					}},
+				},
+				node: &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "host_1",
+					Labels: map[string]string{
+						"label_1": "label_1_val",
+					}}},
+			},
+			want: true,
+		},
+		{
 			name: "labelSelectorTerm and fieldSelectorTerm was set, both node fields and labels (one mismatched)",
 			args: args{
 				nodeSelector: &v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{
@@ -174,6 +230,32 @@ func TestMatchNodeSelectorTerms(t *testing.T) {
 					}}},
 			},
 			want: false,
+		},
+		{
+			name: "multi-selector was set, both node fields and labels (one mismatched)",
+			args: args{
+				nodeSelector: &v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{
+					{
+						MatchExpressions: []v1.NodeSelectorRequirement{{
+							Key:      "label_1",
+							Operator: v1.NodeSelectorOpIn,
+							Values:   []string{"label_1_val"},
+						}},
+					},
+					{
+						MatchFields: []v1.NodeSelectorRequirement{{
+							Key:      "metadata.name",
+							Operator: v1.NodeSelectorOpIn,
+							Values:   []string{"host_1"},
+						}},
+					},
+				}},
+				node: &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "host_1",
+					Labels: map[string]string{
+						"label_1": "label_1_val-failed",
+					}}},
+			},
+			want: true,
 		},
 	}
 
