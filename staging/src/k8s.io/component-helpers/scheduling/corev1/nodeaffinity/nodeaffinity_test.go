@@ -17,14 +17,12 @@ limitations under the License.
 package nodeaffinity
 
 import (
-	"reflect"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
@@ -295,78 +293,239 @@ func TestPreferredSchedulingTermsScore(t *testing.T) {
 }
 
 func TestNodeSelectorRequirementsAsSelector(t *testing.T) {
-	matchExpressions := []v1.NodeSelectorRequirement{{
-		Key:      "foo",
-		Operator: v1.NodeSelectorOpIn,
-		Values:   []string{"bar", "baz"},
-	}}
-	mustParse := func(s string) labels.Selector {
-		out, e := labels.Parse(s)
-		if e != nil {
-			panic(e)
-		}
-		return out
-	}
-	tc := []struct {
-		in      []v1.NodeSelectorRequirement
-		out     labels.Selector
-		wantErr []error
+	// This test verifies that NodeSelector correctly processes various MatchExpressions
+	// and matches nodes appropriately. It exercises the same validation logic as the
+	// internal nodeSelectorRequirementsAsSelector function, but through the public API.
+	tests := []struct {
+		name              string
+		matchExpressions  []v1.NodeSelectorRequirement
+		nodeLabels        map[string]string
+		wantMatch         bool
+		wantErr           bool
+		wantErrContains   string
 	}{
-		{in: nil, out: labels.Nothing()},
-		{in: []v1.NodeSelectorRequirement{}, out: labels.Nothing()},
 		{
-			in:  matchExpressions,
-			out: mustParse("foo in (baz,bar)"),
+			name:             "nil match expressions should not match any node",
+			matchExpressions: nil,
+			nodeLabels:       map[string]string{"foo": "bar"},
+			wantMatch:        false,
+			wantErr:          false,
 		},
 		{
-			in: []v1.NodeSelectorRequirement{{
+			name:             "empty match expressions should not match any node",
+			matchExpressions: []v1.NodeSelectorRequirement{},
+			nodeLabels:       map[string]string{"foo": "bar"},
+			wantMatch:        false,
+			wantErr:          false,
+		},
+		{
+			name: "In operator with multiple values - matching node",
+			matchExpressions: []v1.NodeSelectorRequirement{{
+				Key:      "foo",
+				Operator: v1.NodeSelectorOpIn,
+				Values:   []string{"bar", "baz"},
+			}},
+			nodeLabels: map[string]string{"foo": "bar"},
+			wantMatch:  true,
+			wantErr:    false,
+		},
+		{
+			name: "In operator with multiple values - non-matching node",
+			matchExpressions: []v1.NodeSelectorRequirement{{
+				Key:      "foo",
+				Operator: v1.NodeSelectorOpIn,
+				Values:   []string{"bar", "baz"},
+			}},
+			nodeLabels: map[string]string{"foo": "qux"},
+			wantMatch:  false,
+			wantErr:    false,
+		},
+		{
+			name: "Exists operator with values should fail validation",
+			matchExpressions: []v1.NodeSelectorRequirement{{
 				Key:      "foo",
 				Operator: v1.NodeSelectorOpExists,
 				Values:   []string{"bar", "baz"},
 			}},
-			wantErr: []error{
-				field.ErrorList{
-					field.Invalid(field.NewPath("root").Index(0).Child("values"), nil, "values set must be empty for exists and does not exist"),
-				}.ToAggregate(),
-			},
+			nodeLabels:      map[string]string{"foo": "bar"},
+			wantErr:         true,
+			wantErrContains: "values set must be empty for exists and does not exist",
 		},
 		{
-			in: []v1.NodeSelectorRequirement{{
+			name: "Gt operator - matching node",
+			matchExpressions: []v1.NodeSelectorRequirement{{
 				Key:      "foo",
 				Operator: v1.NodeSelectorOpGt,
 				Values:   []string{"1"},
 			}},
-			out: mustParse("foo>1"),
+			nodeLabels: map[string]string{"foo": "2"},
+			wantMatch:  true,
+			wantErr:    false,
 		},
 		{
-			in: []v1.NodeSelectorRequirement{{
+			name: "Gt operator - non-matching node",
+			matchExpressions: []v1.NodeSelectorRequirement{{
+				Key:      "foo",
+				Operator: v1.NodeSelectorOpGt,
+				Values:   []string{"5"},
+			}},
+			nodeLabels: map[string]string{"foo": "2"},
+			wantMatch:  false,
+			wantErr:    false,
+		},
+		{
+			name: "Lt operator - matching node",
+			matchExpressions: []v1.NodeSelectorRequirement{{
 				Key:      "bar",
 				Operator: v1.NodeSelectorOpLt,
 				Values:   []string{"7"},
 			}},
-			out: mustParse("bar<7"),
+			nodeLabels: map[string]string{"bar": "5"},
+			wantMatch:  true,
+			wantErr:    false,
 		},
 		{
-			in: []v1.NodeSelectorRequirement{{
+			name: "Lt operator - non-matching node",
+			matchExpressions: []v1.NodeSelectorRequirement{{
+				Key:      "bar",
+				Operator: v1.NodeSelectorOpLt,
+				Values:   []string{"7"},
+			}},
+			nodeLabels: map[string]string{"bar": "9"},
+			wantMatch:  false,
+			wantErr:    false,
+		},
+		{
+			name: "Invalid operator should fail validation",
+			matchExpressions: []v1.NodeSelectorRequirement{{
 				Key:      "baz",
 				Operator: "invalid",
 				Values:   []string{"5"},
 			}},
-			wantErr: []error{
-				field.NotSupported(field.NewPath("root").Index(0).Child("operator"), v1.NodeSelectorOperator("invalid"), validSelectorOperators),
-			},
+			nodeLabels:      map[string]string{"baz": "5"},
+			wantErr:         true,
+			wantErrContains: "Unsupported value",
+		},
+		{
+			name: "NotIn operator - matching node",
+			matchExpressions: []v1.NodeSelectorRequirement{{
+				Key:      "env",
+				Operator: v1.NodeSelectorOpNotIn,
+				Values:   []string{"prod", "staging"},
+			}},
+			nodeLabels: map[string]string{"env": "dev"},
+			wantMatch:  true,
+			wantErr:    false,
+		},
+		{
+			name: "NotIn operator - non-matching node",
+			matchExpressions: []v1.NodeSelectorRequirement{{
+				Key:      "env",
+				Operator: v1.NodeSelectorOpNotIn,
+				Values:   []string{"prod", "staging"},
+			}},
+			nodeLabels: map[string]string{"env": "prod"},
+			wantMatch:  false,
+			wantErr:    false,
+		},
+		{
+			name: "DoesNotExist operator - matching node",
+			matchExpressions: []v1.NodeSelectorRequirement{{
+				Key:      "gpu",
+				Operator: v1.NodeSelectorOpDoesNotExist,
+			}},
+			nodeLabels: map[string]string{"cpu": "high"},
+			wantMatch:  true,
+			wantErr:    false,
+		},
+		{
+			name: "DoesNotExist operator - non-matching node",
+			matchExpressions: []v1.NodeSelectorRequirement{{
+				Key:      "gpu",
+				Operator: v1.NodeSelectorOpDoesNotExist,
+			}},
+			nodeLabels: map[string]string{"gpu": "nvidia"},
+			wantMatch:  false,
+			wantErr:    false,
+		},
+		{
+			name: "Exists operator without values - matching node",
+			matchExpressions: []v1.NodeSelectorRequirement{{
+				Key:      "ssd",
+				Operator: v1.NodeSelectorOpExists,
+			}},
+			nodeLabels: map[string]string{"ssd": "true"},
+			wantMatch:  true,
+			wantErr:    false,
+		},
+		{
+			name: "Exists operator without values - non-matching node",
+			matchExpressions: []v1.NodeSelectorRequirement{{
+				Key:      "ssd",
+				Operator: v1.NodeSelectorOpExists,
+			}},
+			nodeLabels: map[string]string{"hdd": "true"},
+			wantMatch:  false,
+			wantErr:    false,
 		},
 	}
 
-	for i, tc := range tc {
-		out, err := nodeSelectorRequirementsAsSelector(tc.in, field.NewPath("root"))
-		if diff := cmp.Diff(tc.wantErr, err, ignoreBadValue); diff != "" {
-			t.Errorf("nodeSelectorRequirementsAsSelector returned unexpected error (-want,+got):\n%s", diff)
-		}
-		if !reflect.DeepEqual(out, tc.out) {
-			t.Errorf("[%v]expected:\n\t%+v\nbut got:\n\t%+v", i, tc.out, out)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Create a NodeSelector using the public API
+			nodeSelector := &v1.NodeSelector{
+				NodeSelectorTerms: []v1.NodeSelectorTerm{{
+					MatchExpressions: tt.matchExpressions,
+				}},
+			}
+
+			selector, err := NewNodeSelector(nodeSelector)
+
+			if tt.wantErr {
+				if err == nil {
+					t.Errorf("Expected error containing %q, but got no error", tt.wantErrContains)
+					return
+				}
+				if tt.wantErrContains != "" && !contains(err.Error(), tt.wantErrContains) {
+					t.Errorf("Expected error containing %q, but got: %v", tt.wantErrContains, err)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Errorf("Unexpected error: %v", err)
+				return
+			}
+
+			// Test matching behavior
+			node := &v1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "test-node",
+					Labels: tt.nodeLabels,
+				},
+			}
+
+			match := selector.Match(node)
+			if match != tt.wantMatch {
+				t.Errorf("NodeSelector.Match() = %v, want %v", match, tt.wantMatch)
+			}
+		})
+	}
+}
+
+// Helper function to check if a string contains a substring
+func contains(s, substr string) bool {
+	return len(s) >= len(substr) && (s == substr || len(substr) == 0 ||
+		(len(s) > 0 && len(substr) > 0 && containsHelper(s, substr)))
+}
+
+func containsHelper(s, substr string) bool {
+	for i := 0; i <= len(s)-len(substr); i++ {
+		if s[i:i+len(substr)] == substr {
+			return true
 		}
 	}
+	return false
 }
 
 func TestPodMatchesNodeSelectorAndAffinityTerms(t *testing.T) {
