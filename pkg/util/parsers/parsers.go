@@ -23,35 +23,44 @@ import (
 	//  Import the crypto/sha512 algorithm for the docker image parser to work with 384 and 512 sha hashes
 	_ "crypto/sha512"
 
-	dockerref "github.com/distribution/reference"
+	"github.com/distribution/reference"
 	"github.com/robfig/cron/v3"
 )
 
 // ParseImageName parses a docker image string into three parts: repo, tag and digest.
 // If both tag and digest are empty, a default image tag will be returned.
 func ParseImageName(image string) (string, string, string, error) {
-	named, err := dockerref.ParseNormalizedNamed(image)
+	// Parse the image reference using the distribution/reference package
+	// ParseNormalizedNamed handles normalization according to Docker conventions:
+	// - Short names like "root" become "docker.io/library/root"
+	// - User repos like "user/repo" become "docker.io/user/repo"
+	// - Custom registries with ports are preserved
+	ref, err := reference.ParseNormalizedNamed(image)
 	if err != nil {
-		return "", "", "", fmt.Errorf("couldn't parse image name %q: %v", image, err)
+		return "", "", "", err
 	}
 
-	repoToPull := named.Name()
-	var tag, digest string
+	// Extract the repository name (normalized, including domain)
+	repoName := ref.Name()
 
-	tagged, ok := named.(dockerref.Tagged)
-	if ok {
+	// Extract tag if present
+	var tag string
+	if tagged, ok := ref.(reference.Tagged); ok {
 		tag = tagged.Tag()
 	}
 
-	digested, ok := named.(dockerref.Digested)
-	if ok {
+	// Extract digest if present
+	var digest string
+	if digested, ok := ref.(reference.Digested); ok {
 		digest = digested.Digest().String()
 	}
-	// If no tag was specified, use the default "latest".
-	if len(tag) == 0 && len(digest) == 0 {
+
+	// Apply default tag "latest" only if both tag and digest are empty
+	if tag == "" && digest == "" {
 		tag = "latest"
 	}
-	return repoToPull, tag, digest, nil
+
+	return repoName, tag, digest, nil
 }
 
 // ParseCronScheduleWithPanicRecovery safely parses a cron schedule, recovering from panics
