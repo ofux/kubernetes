@@ -54,8 +54,9 @@ A Kubernetes scheduler plugin that evaluates pod placement to spread pods evenly
 
 **MatchLabelKeys Support:**
 - When enabled, merge MatchLabelKeys from pod's labels into selector
+- IMPORTANT: Only merge MatchLabelKeys if LabelSelector is non-nil. If LabelSelector is nil, keep the nothingSelector unchanged.
 - Extract label values from incoming pod for keys in MatchLabelKeys
-- Combine extracted labels with existing selector
+- Combine extracted labels with existing selector using mergeLabelSetWithSelector
 
 ### Node Filtering
 
@@ -460,6 +461,8 @@ When implementing functions, you will need to add these imports:
 - `filterTopologySpreadConstraints()` must parse label selector using `metav1.LabelSelectorAsSelector(c.LabelSelector)`
 - When `c.LabelSelector` is nil, `metav1.LabelSelectorAsSelector()` returns an empty selector (labels.nothingSelector)
 - Empty selectors match **zero pods** - this is critical for correctness
+- **CRITICAL**: Do NOT merge MatchLabelKeys when `c.LabelSelector` is nil - must preserve nothingSelector behavior
+- Only merge MatchLabelKeys when `c.LabelSelector` is non-nil AND feature is enabled
 - Default values: MinDomains=1 (use `ptr.Deref(c.MinDomains, 1)`), NodeAffinityPolicy=Honor, NodeTaintsPolicy=Ignore
 - Only process constraints where `WhenUnsatisfiable == action` parameter
 
@@ -510,7 +513,7 @@ Implement these first as they have no dependencies:
 These build on step 1:
 - `mergeLabelSetWithSelector()` - Create selector from labels using `labels.SelectorFromSet()`, then add all requirements from original selector
 - `matchNodeInclusionPolicies()` - Check NodeAffinityPolicy first (return false if doesn't match), then NodeTaintsPolicy (return false if untolerated taints found)
-- `filterTopologySpreadConstraints()` - Loop through constraints, filter by `WhenUnsatisfiable == action`, parse selector, handle MatchLabelKeys if feature enabled, set defaults
+- `filterTopologySpreadConstraints()` - Loop through constraints, filter by `WhenUnsatisfiable == action`, parse selector using `metav1.LabelSelectorAsSelector()`, handle MatchLabelKeys ONLY if LabelSelector is non-nil AND feature enabled, set defaults
 - `buildDefaultConstraints()` - Call `filterTopologySpreadConstraints()` with `pl.defaultConstraints`, get selector using `helper.DefaultSelector()`, return nil if selector is empty, assign selector to all constraints
 
 ### Step 3: Build State Management
@@ -710,5 +713,5 @@ If tests are failing, check these common issues:
 - `metav1.LabelSelectorAsSelector(nil)` returns an empty selector (nothingSelector)
 - Empty selector `.Empty()` returns true
 - Empty selector `.Matches(anything)` returns false (matches zero pods)
-- MatchLabelKeys are merged AFTER parsing the base selector
-- If base selector is nil but MatchLabelKeys exist, start with empty selector then merge
+- CRITICAL: If LabelSelector is nil, do NOT merge MatchLabelKeys - keep the nothingSelector unchanged
+- Only merge MatchLabelKeys when LabelSelector is non-nil (has actual selector requirements)
