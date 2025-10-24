@@ -39,252 +39,324 @@ import (
 	labelsutil "k8s.io/kubernetes/pkg/util/labels"
 )
 
-// rollingUpdate identifies the set of old pods to delete, or additional pods to create on nodes,
-// remaining within the constraints imposed by the update strategy.
 func (dsc *DaemonSetsController) rollingUpdate(ctx context.Context, ds *apps.DaemonSet, nodeList []*v1.Node, hash string) error {
-	logger := klog.FromContext(ctx)
 	nodeToDaemonPods, err := dsc.getNodesToDaemonPods(ctx, ds, false)
 	if err != nil {
 		return fmt.Errorf("couldn't get node to daemon pod mapping for daemon set %q: %v", ds.Name, err)
 	}
-	maxSurge, maxUnavailable, desiredNumberScheduled, err := dsc.updatedDesiredNodeCounts(ctx, ds, nodeList, nodeToDaemonPods)
+
+	// Get template generation for backward compatibility
+	generation, err := util.GetTemplateGeneration(ds)
 	if err != nil {
-		return fmt.Errorf("couldn't get unavailable numbers: %v", err)
+		generation = nil
 	}
 
-	now := dsc.failedPodsBackoff.Clock.Now()
+	// Count desired nodes (nodes where shouldRun=true)
+	var desiredNumberScheduled int
+	for _, node := range nodeList {
+		shouldRun, _ := NodeShouldRunDaemonPod(node, ds)
+		if shouldRun {
+			desiredNumberScheduled++
+		}
+	}
 
-	// When not surging, we delete just enough pods to stay under the maxUnavailable limit, if any
-	// are necessary, and let the core loop create new instances on those nodes.
-	//
-	// Assumptions:
-	// * Expect manage loop to allow no more than one pod per node
-	// * Expect manage loop will create new pods
-	// * Expect manage loop will handle failed pods
-	// * Deleted pods do not count as unavailable so that updates make progress when nodes are down
-	// Invariants:
-	// * The number of new pods that are unavailable must be less than maxUnavailable
-	// * A node with an available old pod is a candidate for deletion if it does not violate other invariants
-	//
-	if maxSurge == 0 {
-		var numUnavailable int
-		var allowedReplacementPods []string
-		var candidatePodsToDelete []string
-		for nodeName, pods := range nodeToDaemonPods {
-			newPod, oldPod, ok := findUpdatedPodsOnNode(ds, pods, hash)
-			if !ok {
-				// let the manage loop clean up this node, and treat it as an unavailable node
-				logger.V(3).Info("DaemonSet has excess pods on node, skipping to allow the core loop to process", "daemonset", klog.KObj(ds), "node", klog.KRef("", nodeName))
+	// Calculate maxSurge and maxUnavailable
+	maxSurge, err := util.SurgeCount(ds, desiredNumberScheduled)
+	if err != nil {
+		return fmt.Errorf("invalid maxSurge value for DaemonSet %s: %v", ds.Name, err)
+	}
+
+	maxUnavailable, err := util.UnavailableCount(ds, desiredNumberScheduled)
+	if err != nil {
+		return fmt.Errorf("invalid maxUnavailable value for DaemonSet %s: %v", ds.Name, err)
+	}
+
+	// Default fallback: when both are 0 and we have nodes to schedule, use maxUnavailable=1
+	if maxSurge == 0 && maxUnavailable == 0 && desiredNumberScheduled > 0 {
+		maxUnavailable = 1
+	}
+
+	// Choose strategy based on maxSurge
+	if maxSurge > 0 {
+		return dsc.rollingUpdateSurge(ctx, ds, nodeList, hash, nodeToDaemonPods, maxSurge, desiredNumberScheduled, generation)
+	}
+	return dsc.rollingUpdateNoSurge(ctx, ds, nodeList, hash, nodeToDaemonPods, maxUnavailable, desiredNumberScheduled, generation)
+}
+
+func (dsc *DaemonSetsController) rollingUpdateNoSurge(ctx context.Context, ds *apps.DaemonSet, nodeList []*v1.Node, hash string, nodeToDaemonPods map[string][]*v1.Pod, maxUnavailable int, desiredNumberScheduled int, generation *int64) error {
+	logger := klog.FromContext(ctx)
+
+	// Count unavailability according to no-surge strategy
+	var numUnavailable int
+
+	for _, node := range nodeList {
+		shouldRun, _ := NodeShouldRunDaemonPod(node, ds)
+		daemonPods, exists := nodeToDaemonPods[node.Name]
+
+		newPod, oldPod, _ := findUpdatedPodsOnNode(ds, daemonPods, hash)
+
+		// Count unavailability
+		switch {
+		case newPod != nil && oldPod != nil:
+			// Node with both old and new pods - count as unavailable
+			numUnavailable++
+		case newPod != nil && oldPod == nil:
+			// Node with only new pod - check if it's available
+			if !podutil.IsPodAvailable(newPod, ds.Spec.MinReadySeconds, metav1.Time{Time: dsc.failedPodsBackoff.Clock.Now()}) {
 				numUnavailable++
-				continue
 			}
-			switch {
-			case oldPod == nil && newPod == nil, oldPod != nil && newPod != nil:
-				// the manage loop will handle creating or deleting the appropriate pod, consider this unavailable
-				numUnavailable++
-			case newPod != nil:
-				// this pod is up to date, check its availability
-				if !podutil.IsPodAvailable(newPod, ds.Spec.MinReadySeconds, metav1.Time{Time: now}) {
-					// an unavailable new pod is counted against maxUnavailable
-					numUnavailable++
-				}
-			default:
-				// this pod is old, it is an update candidate
-				switch {
-				case !podutil.IsPodAvailable(oldPod, ds.Spec.MinReadySeconds, metav1.Time{Time: now}):
-					// the old pod isn't available, so it needs to be replaced
-					logger.V(5).Info("DaemonSet pod on node is out of date and not available, allowing replacement", "daemonset", klog.KObj(ds), "pod", klog.KObj(oldPod), "node", klog.KRef("", nodeName))
-					// record the replacement
-					if allowedReplacementPods == nil {
-						allowedReplacementPods = make([]string, 0, len(nodeToDaemonPods))
-					}
-					allowedReplacementPods = append(allowedReplacementPods, oldPod.Name)
-					numUnavailable++
-				case numUnavailable >= maxUnavailable:
-					// no point considering any other candidates
+		case newPod == nil && oldPod == nil && shouldRun:
+			// Node with neither pod but should run - count as unavailable
+			numUnavailable++
+		case exists && len(daemonPods) > 1:
+			// Node with excess pods (multiple old or multiple new)
+			var oldCount, newCount int
+			for _, pod := range daemonPods {
+				if pod.DeletionTimestamp != nil {
 					continue
-				default:
-					logger.V(5).Info("DaemonSet pod on node is out of date, this is a candidate to replace", "daemonset", klog.KObj(ds), "pod", klog.KObj(oldPod), "node", klog.KRef("", nodeName))
-					// record the candidate
-					if candidatePodsToDelete == nil {
-						candidatePodsToDelete = make([]string, 0, maxUnavailable)
-					}
-					candidatePodsToDelete = append(candidatePodsToDelete, oldPod.Name)
+				}
+				if util.IsPodUpdated(pod, hash, generation) {
+					newCount++
+				} else {
+					oldCount++
 				}
 			}
+			if oldCount > 1 || newCount > 1 {
+				numUnavailable++
+			}
 		}
-
-		// use any of the candidates we can, including the allowedReplacementPods
-		logger.V(5).Info("DaemonSet allowing replacements", "daemonset", klog.KObj(ds), "replacements", len(allowedReplacementPods), "maxUnavailable", maxUnavailable, "numUnavailable", numUnavailable, "candidates", len(candidatePodsToDelete))
-		remainingUnavailable := maxUnavailable - numUnavailable
-		if remainingUnavailable < 0 {
-			remainingUnavailable = 0
-		}
-		if max := len(candidatePodsToDelete); remainingUnavailable > max {
-			remainingUnavailable = max
-		}
-		oldPodsToDelete := append(allowedReplacementPods, candidatePodsToDelete[:remainingUnavailable]...)
-
-		return dsc.syncNodes(ctx, ds, oldPodsToDelete, nil, hash)
 	}
 
-	// When surging, we create new pods whenever an old pod is unavailable, and we can create up
-	// to maxSurge extra pods
-	//
-	// Assumptions:
-	// * Expect manage loop to allow no more than two pods per node, one old, one new
-	// * Expect manage loop will create new pods if there are no pods on node
-	// * Expect manage loop will handle failed pods
-	// * Deleted pods do not count as unavailable so that updates make progress when nodes are down
-	// Invariants:
-	// * A node with an unavailable old pod is a candidate for immediate new pod creation
-	// * An old available pod is deleted if a new pod is available
-	// * No more than maxSurge new pods are created for old available pods at any one time
-	//
-	var oldPodsToDelete []string          // these pods are already updated or unavailable on sunsetted node
-	var shouldNotRunPodsToDelete []string // candidate pods to be deleted on sunsetted nodes
-	var candidateNewNodes []string
-	var allowedNewNodes []string
-	var numSurge int
-	var numAvailable int
+	// Select old pods for deletion
+	var podsToDelete []string
 
-	for nodeName, pods := range nodeToDaemonPods {
-		newPod, oldPod, ok := findUpdatedPodsOnNode(ds, pods, hash)
-		if !ok {
-			// let the manage loop clean up this node, and treat it as a surge node
-			logger.V(3).Info("DaemonSet has excess pods on node, skipping to allow the core loop to process", "daemonset", klog.KObj(ds), "node", klog.KRef("", nodeName))
-			numSurge++
+	for _, node := range nodeList {
+		shouldRun, _ := NodeShouldRunDaemonPod(node, ds)
+		daemonPods, exists := nodeToDaemonPods[node.Name]
+
+		if !exists || len(daemonPods) == 0 {
 			continue
 		}
 
-		// first count availability for all the nodes (even the ones that we are sunsetting due to scheduling constraints)
+		newPod, oldPod, _ := findUpdatedPodsOnNode(ds, daemonPods, hash)
+
+		// Skip nodes with excess pods (let manage loop handle)
+		if len(daemonPods) > 1 {
+			var oldCount, newCount int
+			for _, pod := range daemonPods {
+				if pod.DeletionTimestamp != nil {
+					continue
+				}
+				if util.IsPodUpdated(pod, hash, generation) {
+					newCount++
+				} else {
+					oldCount++
+				}
+			}
+			if oldCount > 1 || newCount > 1 {
+				continue
+			}
+		}
+
+		// Skip nodes with both old and new pods (let manage loop handle)
+		if newPod != nil && oldPod != nil {
+			continue
+		}
+
+		// Only process old pods
+		if oldPod == nil {
+			continue
+		}
+
+		// Always delete unavailable old pods
+		if !podutil.IsPodAvailable(oldPod, ds.Spec.MinReadySeconds, metav1.Time{Time: dsc.failedPodsBackoff.Clock.Now()}) {
+			podsToDelete = append(podsToDelete, oldPod.Name)
+			continue
+		}
+
+		// For sunsetted nodes (shouldRun=false), delete available old pods respecting maxUnavailable
+		if !shouldRun {
+			if numUnavailable+len(podsToDelete) < maxUnavailable {
+				podsToDelete = append(podsToDelete, oldPod.Name)
+			}
+			continue
+		}
+
+		// For regular nodes, delete available old pods until we reach maxUnavailable
+		if numUnavailable+len(podsToDelete) < maxUnavailable {
+			podsToDelete = append(podsToDelete, oldPod.Name)
+		}
+	}
+
+	// Delete selected pods
+	if len(podsToDelete) > 0 {
+		logger.V(4).Info("Deleting pods in no-surge mode", "daemonset", klog.KObj(ds), "count", len(podsToDelete))
+		return dsc.syncNodes(ctx, ds, podsToDelete, nil, hash)
+	}
+
+	return nil
+}
+
+func (dsc *DaemonSetsController) rollingUpdateSurge(ctx context.Context, ds *apps.DaemonSet, nodeList []*v1.Node, hash string, nodeToDaemonPods map[string][]*v1.Pod, maxSurge int, desiredNumberScheduled int, generation *int64) error {
+	logger := klog.FromContext(ctx)
+	now := dsc.failedPodsBackoff.Clock.Now()
+
+	// Count surge and availability
+	var numSurge, numAvailable int
+
+	for _, node := range nodeList {
+		shouldRun, _ := NodeShouldRunDaemonPod(node, ds)
+		daemonPods, exists := nodeToDaemonPods[node.Name]
+
+		if !exists || len(daemonPods) == 0 {
+			continue
+		}
+
+		newPod, oldPod, _ := findUpdatedPodsOnNode(ds, daemonPods, hash)
+
+		// Count surge
+		if newPod != nil && oldPod != nil {
+			// Node with both pods - new pod is surging if unavailable
+			if !podutil.IsPodAvailable(newPod, ds.Spec.MinReadySeconds, metav1.Time{Time: now}) {
+				numSurge++
+			}
+		}
+
+		// Check for excess pods
+		if len(daemonPods) > 1 {
+			var oldCount, newCount int
+			for _, pod := range daemonPods {
+				if pod.DeletionTimestamp != nil {
+					continue
+				}
+				if util.IsPodUpdated(pod, hash, generation) {
+					newCount++
+				} else {
+					oldCount++
+				}
+			}
+			if oldCount > 1 || newCount > 1 {
+				numSurge++
+			}
+		}
+
+		// Count availability - old pods everywhere, new pods only on nodes without old pods
 		if oldPod != nil {
 			if podutil.IsPodAvailable(oldPod, ds.Spec.MinReadySeconds, metav1.Time{Time: now}) {
 				numAvailable++
 			}
-		} else if newPod != nil {
+		} else if newPod != nil && shouldRun {
+			// New pod on node without old pod
 			if podutil.IsPodAvailable(newPod, ds.Spec.MinReadySeconds, metav1.Time{Time: now}) {
 				numAvailable++
 			}
 		}
+	}
 
-		switch {
-		case oldPod == nil:
-			// we don't need to do anything to this node, the manage loop will handle it
-		case newPod == nil:
-			// this is a surge candidate
-			switch {
-			case !podutil.IsPodAvailable(oldPod, ds.Spec.MinReadySeconds, metav1.Time{Time: now}):
-				node, err := dsc.nodeLister.Get(nodeName)
-				if err != nil {
-					return fmt.Errorf("couldn't get node for nodeName %q: %v", nodeName, err)
-				}
-				if shouldRun, _ := NodeShouldRunDaemonPod(node, ds); !shouldRun {
-					logger.V(5).Info("DaemonSet pod on node is not available and does not match scheduling constraints, remove old pod", "daemonset", klog.KObj(ds), "node", nodeName, "oldPod", klog.KObj(oldPod))
-					oldPodsToDelete = append(oldPodsToDelete, oldPod.Name)
-					continue
-				}
-				// the old pod isn't available, allow it to become a replacement
-				logger.V(5).Info("Pod on node is out of date and not available, allowing replacement", "daemonset", klog.KObj(ds), "pod", klog.KObj(oldPod), "node", klog.KRef("", nodeName))
-				// record the replacement
-				if allowedNewNodes == nil {
-					allowedNewNodes = make([]string, 0, len(nodeToDaemonPods))
-				}
-				allowedNewNodes = append(allowedNewNodes, nodeName)
-			default:
-				node, err := dsc.nodeLister.Get(nodeName)
-				if err != nil {
-					return fmt.Errorf("couldn't get node for nodeName %q: %v", nodeName, err)
-				}
-				if shouldRun, _ := NodeShouldRunDaemonPod(node, ds); !shouldRun {
-					shouldNotRunPodsToDelete = append(shouldNotRunPodsToDelete, oldPod.Name)
-					continue
-				}
-				if numSurge >= maxSurge {
-					// no point considering any other candidates
-					continue
-				}
-				logger.V(5).Info("DaemonSet pod on node is out of date, this is a surge candidate", "daemonset", klog.KObj(ds), "pod", klog.KObj(oldPod), "node", klog.KRef("", nodeName))
-				// record the candidate
-				if candidateNewNodes == nil {
-					candidateNewNodes = make([]string, 0, maxSurge)
-				}
-				candidateNewNodes = append(candidateNewNodes, nodeName)
-			}
-		default:
-			// we have already surged onto this node, determine our state
-			if !podutil.IsPodAvailable(newPod, ds.Spec.MinReadySeconds, metav1.Time{Time: now}) {
-				// we're waiting to go available here
-				numSurge++
+	// Create new pods
+	var nodesToCreatePods []string
+	for _, node := range nodeList {
+		shouldRun, _ := NodeShouldRunDaemonPod(node, ds)
+		if !shouldRun {
+			continue
+		}
+
+		daemonPods := nodeToDaemonPods[node.Name]
+		newPod, oldPod, _ := findUpdatedPodsOnNode(ds, daemonPods, hash)
+
+		// Skip if new pod already exists
+		if newPod != nil {
+			continue
+		}
+
+		// Skip if no old pod exists (manage loop will handle)
+		if oldPod == nil {
+			continue
+		}
+
+		// Always create new pod if old pod is unavailable
+		if !podutil.IsPodAvailable(oldPod, ds.Spec.MinReadySeconds, metav1.Time{Time: now}) {
+			nodesToCreatePods = append(nodesToCreatePods, node.Name)
+			continue
+		}
+
+		// Create new pod if we haven't reached maxSurge
+		if numSurge+len(nodesToCreatePods) < maxSurge {
+			nodesToCreatePods = append(nodesToCreatePods, node.Name)
+		}
+	}
+
+	// Delete old pods
+	var podsToDelete []string
+	for _, node := range nodeList {
+		shouldRun, _ := NodeShouldRunDaemonPod(node, ds)
+		daemonPods, exists := nodeToDaemonPods[node.Name]
+
+		if !exists || len(daemonPods) == 0 {
+			continue
+		}
+
+		newPod, oldPod, _ := findUpdatedPodsOnNode(ds, daemonPods, hash)
+
+		// Skip if no old pod
+		if oldPod == nil {
+			continue
+		}
+
+		// For sunsetted nodes (shouldRun=false)
+		if !shouldRun {
+			// Delete immediately if unavailable
+			if !podutil.IsPodAvailable(oldPod, ds.Spec.MinReadySeconds, metav1.Time{Time: now}) {
+				podsToDelete = append(podsToDelete, oldPod.Name)
 				continue
 			}
-			// we're available, delete the old pod
-			logger.V(5).Info("DaemonSet pod on node is available, remove old pod", "daemonset", klog.KObj(ds), "newPod", klog.KObj(newPod), "node", nodeName, "oldPod", klog.KObj(oldPod))
-			oldPodsToDelete = append(oldPodsToDelete, oldPod.Name)
-		}
-	}
 
-	// use any of the candidates we can, including the allowedNewNodes
-	logger.V(5).Info("DaemonSet allowing replacements", "daemonset", klog.KObj(ds), "replacements", len(allowedNewNodes), "maxSurge", maxSurge, "numSurge", numSurge, "candidates", len(candidateNewNodes))
-	remainingSurge := maxSurge - numSurge
-
-	// With maxSurge, the application owner expects 100% availability.
-	// When the scheduling constraint change from node A to node B, we do not want the application to stay
-	// without any available pods. Only delete a pod on node A when a pod on node B becomes available.
-	if deletablePodsNumber := numAvailable - desiredNumberScheduled; deletablePodsNumber > 0 {
-		if shouldNotRunPodsToDeleteNumber := len(shouldNotRunPodsToDelete); deletablePodsNumber > shouldNotRunPodsToDeleteNumber {
-			deletablePodsNumber = shouldNotRunPodsToDeleteNumber
-		}
-		for _, podToDeleteName := range shouldNotRunPodsToDelete[:deletablePodsNumber] {
-			podToDelete, err := dsc.podLister.Pods(ds.Namespace).Get(podToDeleteName)
-			if err != nil {
-				if errors.IsNotFound(err) {
-					continue
-				}
-				return fmt.Errorf("couldn't get pod which should be deleted due to scheduling constraints %q: %v", podToDeleteName, err)
+			// Delete if we have excess availability
+			if numAvailable > desiredNumberScheduled {
+				podsToDelete = append(podsToDelete, oldPod.Name)
+				numAvailable-- // Adjust for next iteration
+				continue
 			}
-			logger.V(5).Info("DaemonSet pod on node should be deleted due to scheduling constraints", "daemonset", klog.KObj(ds), "pod", klog.KObj(podToDelete), "node", podToDelete.Spec.NodeName)
-			oldPodsToDelete = append(oldPodsToDelete, podToDeleteName)
+			continue
+		}
+
+		// For regular nodes, delete old pod when new pod becomes available
+		if newPod != nil && podutil.IsPodAvailable(newPod, ds.Spec.MinReadySeconds, metav1.Time{Time: now}) {
+			podsToDelete = append(podsToDelete, oldPod.Name)
 		}
 	}
 
-	if remainingSurge < 0 {
-		remainingSurge = 0
+	// Sync pods (create and delete)
+	if len(nodesToCreatePods) > 0 || len(podsToDelete) > 0 {
+		logger.V(4).Info("Rolling update surge mode", "daemonset", klog.KObj(ds), "creating", len(nodesToCreatePods), "deleting", len(podsToDelete))
+		return dsc.syncNodes(ctx, ds, podsToDelete, nodesToCreatePods, hash)
 	}
-	if max := len(candidateNewNodes); remainingSurge > max {
-		remainingSurge = max
-	}
-	newNodesToCreate := append(allowedNewNodes, candidateNewNodes[:remainingSurge]...)
 
-	return dsc.syncNodes(ctx, ds, oldPodsToDelete, newNodesToCreate, hash)
+	return nil
 }
 
-// findUpdatedPodsOnNode looks at non-deleted pods on a given node and returns true if there
-// is at most one of each old and new pods, or false if there are multiples. We can skip
-// processing the particular node in those scenarios and let the manage loop prune the
-// excess pods for our next time around.
 func findUpdatedPodsOnNode(ds *apps.DaemonSet, podsOnNode []*v1.Pod, hash string) (newPod, oldPod *v1.Pod, ok bool) {
+	// Get the template generation for backward compatibility
+	generation, err := util.GetTemplateGeneration(ds)
+	if err != nil {
+		generation = nil
+	}
+
+	// Find new and old pods on this node (excluding deleted pods)
 	for _, pod := range podsOnNode {
 		if pod.DeletionTimestamp != nil {
 			continue
 		}
-		generation, err := util.GetTemplateGeneration(ds)
-		if err != nil {
-			generation = nil
-		}
+
 		if util.IsPodUpdated(pod, hash, generation) {
-			if newPod != nil {
-				return nil, nil, false
-			}
 			newPod = pod
 		} else {
-			if oldPod != nil {
-				return nil, nil, false
-			}
 			oldPod = pod
 		}
 	}
-	return newPod, oldPod, true
+
+	// Return true if we found at least one pod (new or old)
+	return newPod, oldPod, newPod != nil || oldPod != nil
 }
 
 // constructHistory finds all histories controlled by the given DaemonSet, and
@@ -579,42 +651,46 @@ func (dsc *DaemonSetsController) snapshot(ctx context.Context, ds *apps.DaemonSe
 	return history, err
 }
 
-// updatedDesiredNodeCounts calculates the true number of allowed surge, unavailable or desired scheduled pods and
-// updates the nodeToDaemonPods array to include an empty array for every node that is not scheduled.
-func (dsc *DaemonSetsController) updatedDesiredNodeCounts(ctx context.Context, ds *apps.DaemonSet, nodeList []*v1.Node, nodeToDaemonPods map[string][]*v1.Pod) (int, int, int, error) {
-	var desiredNumberScheduled int
-	logger := klog.FromContext(ctx)
-	for i := range nodeList {
-		node := nodeList[i]
-		wantToRun, _ := NodeShouldRunDaemonPod(node, ds)
-		if !wantToRun {
+func (dsc *DaemonSetsController) updatedDesiredNodeCounts(ctx context.Context, ds *apps.DaemonSet, nodeList []*v1.Node, nodeToDaemonPods map[string][]*v1.Pod, hash string) (int, int, int, error) {
+	var desiredNumberScheduled, currentNumberScheduled, updatedNumberScheduled int
+
+	// Get the template generation for backward compatibility
+	generation, err := util.GetTemplateGeneration(ds)
+	if err != nil {
+		generation = nil
+	}
+
+	for _, node := range nodeList {
+		shouldRun, _ := NodeShouldRunDaemonPod(node, ds)
+		if !shouldRun {
 			continue
 		}
+
 		desiredNumberScheduled++
 
-		if _, exists := nodeToDaemonPods[node.Name]; !exists {
-			nodeToDaemonPods[node.Name] = nil
+		daemonPods, exists := nodeToDaemonPods[node.Name]
+		if !exists {
+			continue
+		}
+
+		// Count pods that are not being deleted
+		for _, pod := range daemonPods {
+			if pod.DeletionTimestamp != nil {
+				continue
+			}
+
+			currentNumberScheduled++
+
+			if util.IsPodUpdated(pod, hash, generation) {
+				updatedNumberScheduled++
+			}
+
+			// Only count the oldest pod per node
+			break
 		}
 	}
 
-	maxUnavailable, err := util.UnavailableCount(ds, desiredNumberScheduled)
-	if err != nil {
-		return -1, -1, -1, fmt.Errorf("invalid value for MaxUnavailable: %v", err)
-	}
-
-	maxSurge, err := util.SurgeCount(ds, desiredNumberScheduled)
-	if err != nil {
-		return -1, -1, -1, fmt.Errorf("invalid value for MaxSurge: %v", err)
-	}
-
-	// if the daemonset returned with an impossible configuration, obey the default of unavailable=1 (in the
-	// event the apiserver returns 0 for both surge and unavailability)
-	if desiredNumberScheduled > 0 && maxUnavailable == 0 && maxSurge == 0 {
-		logger.Info("DaemonSet is not configured for surge or unavailability, defaulting to accepting unavailability", "daemonset", klog.KObj(ds))
-		maxUnavailable = 1
-	}
-	logger.V(5).Info("DaemonSet with maxSurge and maxUnavailable", "daemonset", klog.KObj(ds), "maxSurge", maxSurge, "maxUnavailable", maxUnavailable)
-	return maxSurge, maxUnavailable, desiredNumberScheduled, nil
+	return desiredNumberScheduled, currentNumberScheduled, updatedNumberScheduled, nil
 }
 
 type historiesByRevision []*apps.ControllerRevision
