@@ -24,6 +24,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	extensions "k8s.io/api/extensions/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	v1helper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
 )
 
@@ -128,14 +129,64 @@ func AllowsSurge(ds *apps.DaemonSet) bool {
 }
 
 func SurgeCount(ds *apps.DaemonSet, numberToSchedule int) (int, error) {
-	return 0, nil
+	if ds.Spec.UpdateStrategy.Type != apps.RollingUpdateDaemonSetStrategyType {
+		return 0, nil
+	}
+	rollingUpdate := ds.Spec.UpdateStrategy.RollingUpdate
+	if rollingUpdate == nil {
+		return 0, nil
+	}
+
+	intOrPercent := rollingUpdate.MaxSurge
+	if intOrPercent == nil {
+		return 0, nil
+	}
+
+	maxSurge, err := intstr.GetScaledValueFromIntOrPercent(intOrPercent, numberToSchedule, true)
+	if err != nil {
+		return 0, err
+	}
+	return maxSurge, nil
 }
 
 func UnavailableCount(ds *apps.DaemonSet, numberToSchedule int) (int, error) {
-	return 0, nil
+	if ds.Spec.UpdateStrategy.Type != apps.RollingUpdateDaemonSetStrategyType {
+		return 0, nil
+	}
+	rollingUpdate := ds.Spec.UpdateStrategy.RollingUpdate
+	if rollingUpdate == nil {
+		return 0, nil
+	}
+
+	intOrPercent := rollingUpdate.MaxUnavailable
+	if intOrPercent == nil {
+		return 0, nil
+	}
+
+	maxUnavailable, err := intstr.GetScaledValueFromIntOrPercent(intOrPercent, numberToSchedule, true)
+	if err != nil {
+		return 0, err
+	}
+	return maxUnavailable, nil
 }
 
 func IsPodUpdated(pod *v1.Pod, hash string, dsTemplateGeneration *int64) bool {
+	// Check if pod matches current template hash
+	if hash != "" && pod.Labels[apps.DefaultDaemonSetUniqueLabelKey] == hash {
+		return true
+	}
+
+	// For backward compatibility, check generation label
+	if dsTemplateGeneration != nil {
+		generationStr, ok := pod.Labels[extensions.DaemonSetTemplateGenerationKey]
+		if ok {
+			generation, err := strconv.ParseInt(generationStr, 10, 64)
+			if err == nil && generation == *dsTemplateGeneration {
+				return true
+			}
+		}
+	}
+
 	return false
 }
 
