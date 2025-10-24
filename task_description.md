@@ -26,9 +26,9 @@ Supported operators:
 - In: node label value must be in the provided value list
 - NotIn: node label value must not be in the provided value list
 - Exists: node must have the label key (values ignored)
-  - Validation should ensure values list is empty
+  - Validation should ensure values list is empty with error message: "values set must be empty for exists and does not exist"
 - DoesNotExist: node must not have the label key (values ignored)
-  - Validation should ensure values list is empty
+  - Validation should ensure values list is empty with error message: "values set must be empty for exists and does not exist"
 - Gt: node label value must be greater than the provided value (string comparison)
 - Lt: node label value must be less than the provided value (string comparison)
 
@@ -46,6 +46,7 @@ Supported operators:
 - Terms with weight 0 are ignored during parsing
 - Score is sum of weights for all matching terms
 - Non-matching terms contribute 0 to the score
+- When constructing error paths for preferred terms, include the "preference" field in the path
 
 ### Required Node Affinity
 
