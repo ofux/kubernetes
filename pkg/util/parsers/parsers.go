@@ -23,35 +23,52 @@ import (
 	//  Import the crypto/sha512 algorithm for the docker image parser to work with 384 and 512 sha hashes
 	_ "crypto/sha512"
 
-	dockerref "github.com/distribution/reference"
+	"github.com/distribution/reference"
 	"github.com/robfig/cron/v3"
 )
 
 // ParseImageName parses a docker image string into three parts: repo, tag and digest.
 // If both tag and digest are empty, a default image tag will be returned.
 func ParseImageName(image string) (string, string, string, error) {
-	named, err := dockerref.ParseNormalizedNamed(image)
+	// Parse the image reference using the distribution/reference library
+	ref, err := reference.ParseAnyReference(image)
 	if err != nil {
-		return "", "", "", fmt.Errorf("couldn't parse image name %q: %v", image, err)
+		return "", "", "", err
 	}
 
-	repoToPull := named.Name()
-	var tag, digest string
+	var repo, tag, digest string
 
-	tagged, ok := named.(dockerref.Tagged)
-	if ok {
-		tag = tagged.Tag()
+	// Handle different reference types
+	switch v := ref.(type) {
+	case reference.Named:
+		// Get the normalized repository name
+		repo = v.Name()
+
+		// Extract tag if present
+		if tagged, ok := v.(reference.Tagged); ok {
+			tag = tagged.Tag()
+		}
+
+		// Extract digest if present
+		if digested, ok := v.(reference.Digested); ok {
+			digest = digested.Digest().String()
+		}
+
+		// Apply default tag "latest" if neither tag nor digest is specified
+		if tag == "" && digest == "" {
+			tag = "latest"
+		}
+
+	case reference.Digested:
+		// Reject bare digest references (64-byte hex strings)
+		// These are not valid Docker image references
+		return "", "", "", fmt.Errorf("invalid reference format")
+
+	default:
+		return "", "", "", fmt.Errorf("unsupported reference type: %T", ref)
 	}
 
-	digested, ok := named.(dockerref.Digested)
-	if ok {
-		digest = digested.Digest().String()
-	}
-	// If no tag was specified, use the default "latest".
-	if len(tag) == 0 && len(digest) == 0 {
-		tag = "latest"
-	}
-	return repoToPull, tag, digest, nil
+	return repo, tag, digest, nil
 }
 
 // ParseCronScheduleWithPanicRecovery safely parses a cron schedule, recovering from panics
