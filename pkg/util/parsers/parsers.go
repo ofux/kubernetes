@@ -23,14 +23,44 @@ import (
 	//  Import the crypto/sha512 algorithm for the docker image parser to work with 384 and 512 sha hashes
 	_ "crypto/sha512"
 
-	_ "github.com/distribution/reference"
+	"github.com/distribution/reference"
 	"github.com/robfig/cron/v3"
 )
 
 // ParseImageName parses a docker image string into three parts: repo, tag and digest.
 // If both tag and digest are empty, a default image tag will be returned.
 func ParseImageName(image string) (string, string, string, error) {
-	return "", "", "", fmt.Errorf("not implemented")
+	// Parse the image reference using the distribution/reference package
+	// ParseNormalizedNamed handles normalization according to Docker conventions:
+	// - Short names like "root" become "docker.io/library/root"
+	// - User repos like "user/repo" become "docker.io/user/repo"
+	// - Custom registries with ports are preserved
+	ref, err := reference.ParseNormalizedNamed(image)
+	if err != nil {
+		return "", "", "", err
+	}
+
+	// Extract the repository name (normalized, including domain)
+	repoName := ref.Name()
+
+	// Extract tag if present
+	var tag string
+	if tagged, ok := ref.(reference.Tagged); ok {
+		tag = tagged.Tag()
+	}
+
+	// Extract digest if present
+	var digest string
+	if digested, ok := ref.(reference.Digested); ok {
+		digest = digested.Digest().String()
+	}
+
+	// Apply default tag "latest" only if both tag and digest are empty
+	if tag == "" && digest == "" {
+		tag = "latest"
+	}
+
+	return repoName, tag, digest, nil
 }
 
 // ParseCronScheduleWithPanicRecovery safely parses a cron schedule, recovering from panics
