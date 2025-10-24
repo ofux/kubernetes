@@ -50,6 +50,98 @@ func newPod(podName string, nodeName string, label map[string]string) *v1.Pod {
 	return pod
 }
 
+func TestIsPodUpdated(t *testing.T) {
+	templateGeneration := ptr.To[int64](12345)
+	badGeneration := ptr.To[int64](12350)
+	hash := "55555"
+	labels := map[string]string{extensions.DaemonSetTemplateGenerationKey: fmt.Sprint(*templateGeneration), extensions.DefaultDaemonSetUniqueLabelKey: hash}
+	labelsNoHash := map[string]string{extensions.DaemonSetTemplateGenerationKey: fmt.Sprint(*templateGeneration)}
+	tests := []struct {
+		test               string
+		templateGeneration *int64
+		pod                *v1.Pod
+		hash               string
+		isUpdated          bool
+	}{
+		{
+			"templateGeneration and hash both match",
+			templateGeneration,
+			newPod("pod1", "node1", labels),
+			hash,
+			true,
+		},
+		{
+			"templateGeneration matches, hash doesn't",
+			templateGeneration,
+			newPod("pod1", "node1", labels),
+			hash + "123",
+			true,
+		},
+		{
+			"templateGeneration matches, no hash label, has hash",
+			templateGeneration,
+			newPod("pod1", "node1", labelsNoHash),
+			hash,
+			true,
+		},
+		{
+			"templateGeneration matches, no hash label, no hash",
+			templateGeneration,
+			newPod("pod1", "node1", labelsNoHash),
+			"",
+			true,
+		},
+		{
+			"templateGeneration matches, has hash label, no hash",
+			templateGeneration,
+			newPod("pod1", "node1", labels),
+			"",
+			true,
+		},
+		{
+			"templateGeneration doesn't match, hash does",
+			badGeneration,
+			newPod("pod1", "node1", labels),
+			hash,
+			true,
+		},
+		{
+			"templateGeneration and hash don't match",
+			badGeneration,
+			newPod("pod1", "node1", labels),
+			hash + "123",
+			false,
+		},
+		{
+			"empty labels, no hash",
+			templateGeneration,
+			newPod("pod1", "node1", map[string]string{}),
+			"",
+			false,
+		},
+		{
+			"empty labels",
+			templateGeneration,
+			newPod("pod1", "node1", map[string]string{}),
+			hash,
+			false,
+		},
+		{
+			"no labels",
+			templateGeneration,
+			newPod("pod1", "node1", nil),
+			hash,
+			false,
+		},
+	}
+	for _, test := range tests {
+		updated := IsPodUpdated(test.pod, test.hash, test.templateGeneration)
+		if updated != test.isUpdated {
+			t.Errorf("%s: IsPodUpdated returned wrong value. Expected %t, got %t", test.test, test.isUpdated, updated)
+		}
+	}
+}
+
 func TestCreatePodTemplate(t *testing.T) {
 	tests := []struct {
 		templateGeneration *int64
