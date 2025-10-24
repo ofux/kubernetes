@@ -30,6 +30,7 @@ func TestGetPodQOS(t *testing.T) {
 		pod  *corev1.Pod
 		want corev1.PodQOSClass
 	}{
+		// Tests with cached QoS in pod status
 		{
 			name: "guaranteed pod with status",
 			pod: &corev1.Pod{
@@ -57,6 +58,7 @@ func TestGetPodQOS(t *testing.T) {
 			},
 			want: corev1.PodQOSBestEffort,
 		},
+		// Tests without status - Guaranteed class
 		{
 			name: "guaranteed pod without status",
 			pod: &corev1.Pod{
@@ -117,6 +119,70 @@ func TestGetPodQOS(t *testing.T) {
 			want: corev1.PodQOSGuaranteed,
 		},
 		{
+			name: "guaranteed pod with init container",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					InitContainers: []corev1.Container{
+						{
+							Name: "init-container",
+							Resources: corev1.ResourceRequirements{
+								Requests: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("500m"),
+									corev1.ResourceMemory: resource.MustParse("512Mi"),
+								},
+								Limits: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("500m"),
+									corev1.ResourceMemory: resource.MustParse("512Mi"),
+								},
+							},
+						},
+					},
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+							Resources: corev1.ResourceRequirements{
+								Requests: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("1"),
+									corev1.ResourceMemory: resource.MustParse("1Gi"),
+								},
+								Limits: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("1"),
+									corev1.ResourceMemory: resource.MustParse("1Gi"),
+								},
+							},
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSGuaranteed,
+		},
+		{
+			name: "guaranteed pod with non-QoS resources ignored",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+							Resources: corev1.ResourceRequirements{
+								Requests: corev1.ResourceList{
+									corev1.ResourceCPU:              resource.MustParse("1"),
+									corev1.ResourceMemory:           resource.MustParse("1Gi"),
+									corev1.ResourceEphemeralStorage: resource.MustParse("10Gi"),
+								},
+								Limits: corev1.ResourceList{
+									corev1.ResourceCPU:              resource.MustParse("1"),
+									corev1.ResourceMemory:           resource.MustParse("1Gi"),
+									corev1.ResourceEphemeralStorage: resource.MustParse("20Gi"),
+								},
+							},
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSGuaranteed,
+		},
+		// Tests without status - Burstable class
+		{
 			name: "burstable pod without status",
 			pod: &corev1.Pod{
 				Spec: corev1.PodSpec{
@@ -176,6 +242,142 @@ func TestGetPodQOS(t *testing.T) {
 			want: corev1.PodQOSBurstable,
 		},
 		{
+			name: "burstable pod with requests only",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+							Resources: corev1.ResourceRequirements{
+								Requests: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("1"),
+									corev1.ResourceMemory: resource.MustParse("1Gi"),
+								},
+							},
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBurstable,
+		},
+		{
+			name: "burstable pod with limits only",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+							Resources: corev1.ResourceRequirements{
+								Limits: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("1"),
+									corev1.ResourceMemory: resource.MustParse("1Gi"),
+								},
+							},
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBurstable,
+		},
+		{
+			name: "burstable pod with only CPU limits",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+							Resources: corev1.ResourceRequirements{
+								Limits: corev1.ResourceList{
+									corev1.ResourceCPU: resource.MustParse("1"),
+								},
+							},
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBurstable,
+		},
+		{
+			name: "burstable pod with only Memory limits",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+							Resources: corev1.ResourceRequirements{
+								Limits: corev1.ResourceList{
+									corev1.ResourceMemory: resource.MustParse("1Gi"),
+								},
+							},
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBurstable,
+		},
+		{
+			name: "burstable pod with init container missing limits",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					InitContainers: []corev1.Container{
+						{
+							Name: "init-container",
+							Resources: corev1.ResourceRequirements{
+								Requests: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("500m"),
+									corev1.ResourceMemory: resource.MustParse("512Mi"),
+								},
+								Limits: corev1.ResourceList{
+									corev1.ResourceCPU: resource.MustParse("500m"),
+									// Memory limit missing
+								},
+							},
+						},
+					},
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+							Resources: corev1.ResourceRequirements{
+								Requests: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("1"),
+									corev1.ResourceMemory: resource.MustParse("1Gi"),
+								},
+								Limits: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("1"),
+									corev1.ResourceMemory: resource.MustParse("1Gi"),
+								},
+							},
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBurstable,
+		},
+		{
+			name: "burstable pod with memory mismatch",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+							Resources: corev1.ResourceRequirements{
+								Requests: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("1"),
+									corev1.ResourceMemory: resource.MustParse("1Gi"),
+								},
+								Limits: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("1"),
+									corev1.ResourceMemory: resource.MustParse("2Gi"),
+								},
+							},
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBurstable,
+		},
+		// Tests without status - BestEffort class
+		{
 			name: "besteffort pod without status",
 			pod: &corev1.Pod{
 				Spec: corev1.PodSpec{
@@ -183,6 +385,252 @@ func TestGetPodQOS(t *testing.T) {
 						{
 							Name:      "container1",
 							Resources: corev1.ResourceRequirements{},
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBestEffort,
+		},
+		{
+			name: "besteffort pod with two containers",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name:      "container1",
+							Resources: corev1.ResourceRequirements{},
+						},
+						{
+							Name:      "container2",
+							Resources: corev1.ResourceRequirements{},
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBestEffort,
+		},
+		{
+			name: "besteffort pod with init container",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					InitContainers: []corev1.Container{
+						{
+							Name:      "init-container",
+							Resources: corev1.ResourceRequirements{},
+						},
+					},
+					Containers: []corev1.Container{
+						{
+							Name:      "container1",
+							Resources: corev1.ResourceRequirements{},
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBestEffort,
+		},
+		{
+			name: "besteffort pod with only non-QoS resources",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+							Resources: corev1.ResourceRequirements{
+								Requests: corev1.ResourceList{
+									corev1.ResourceEphemeralStorage: resource.MustParse("10Gi"),
+								},
+								Limits: corev1.ResourceList{
+									corev1.ResourceEphemeralStorage: resource.MustParse("20Gi"),
+								},
+							},
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBestEffort,
+		},
+		{
+			name: "besteffort pod with zero CPU and Memory",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+							Resources: corev1.ResourceRequirements{
+								Requests: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("0"),
+									corev1.ResourceMemory: resource.MustParse("0"),
+								},
+								Limits: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("0"),
+									corev1.ResourceMemory: resource.MustParse("0"),
+								},
+							},
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBestEffort,
+		},
+		// Tests with pod-level resources
+		{
+			name: "guaranteed pod with pod-level resources",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Resources: &corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("2"),
+							corev1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("2"),
+							corev1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+					},
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSGuaranteed,
+		},
+		{
+			name: "burstable pod with pod-level resources",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Resources: &corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("1"),
+							corev1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("2"),
+							corev1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+					},
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBurstable,
+		},
+		{
+			name: "burstable pod with pod-level resources requests only",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Resources: &corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("1"),
+							corev1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+					},
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBurstable,
+		},
+		{
+			name: "burstable pod with pod-level resources limits only",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Resources: &corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("2"),
+							corev1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+					},
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBurstable,
+		},
+		{
+			name: "burstable pod with pod-level resources missing CPU limit",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Resources: &corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("1"),
+							corev1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+					},
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBurstable,
+		},
+		{
+			name: "burstable pod with pod-level resources missing Memory limit",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Resources: &corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("1"),
+							corev1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("1"),
+						},
+					},
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBurstable,
+		},
+		{
+			name: "besteffort pod with pod-level resources empty",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Resources: &corev1.ResourceRequirements{},
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
+						},
+					},
+				},
+			},
+			want: corev1.PodQOSBestEffort,
+		},
+		{
+			name: "besteffort pod with pod-level non-QoS resources only",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Resources: &corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceEphemeralStorage: resource.MustParse("10Gi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceEphemeralStorage: resource.MustParse("20Gi"),
+						},
+					},
+					Containers: []corev1.Container{
+						{
+							Name: "container1",
 						},
 					},
 				},
